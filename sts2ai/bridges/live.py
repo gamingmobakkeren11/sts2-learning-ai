@@ -70,11 +70,42 @@ class LiveBridge:
             time.sleep(self.poll_interval)
 
     def step(self, action: Action) -> Observation:
+        before = self._request("GET")
         resp = self._request("POST", action.payload)
         if resp.get("status") == "error":
-            raise RuntimeError(f"action rejected: {action.payload} -> {resp}")
-        time.sleep(self.poll_interval)
+            # The state we chose from was stale (game busy, energy/hand changed mid-animation):
+            # wait and re-read instead of aborting. Only give up after many errors in a row.
+            self._errors_in_a_row = getattr(self, "_errors_in_a_row", 0) + 1
+            if self._errors_in_a_row > 10:
+                raise RuntimeError(f"action rejected: {action.payload} -> {resp}")
+            time.sleep(self.poll_interval * 2)
+            return self.observe()
+        self._errors_in_a_row = 0
+        self._wait_for_change(before, action)
         return self.observe()
+
+    @staticmethod
+    def _signature(raw: dict, kind: str) -> Any:
+        st = raw.get("state_type")
+        if kind == "end_turn":
+            b = raw.get("battle") or {}
+            return (st, b.get("round"), b.get("turn"), b.get("is_play_phase"))
+        if kind == "play_card":
+            p = raw.get("player") or {}
+            return (st, p.get("energy"), len(p.get("hand") or []))
+        if kind == "choose_map_node":
+            return (st, (raw.get("run") or {}).get("floor"))
+        return json.dumps(raw, sort_keys=True, ensure_ascii=False)
+
+    def _wait_for_change(self, before: dict, action: Action) -> None:
+        """Poll until the state visibly changes after an action, so the same action
+        is not sent twice while the game is still animating (end turn, map travel)."""
+        sig = self._signature(before, action.kind)
+        deadline = time.monotonic() + self.settle_timeout
+        while time.monotonic() < deadline:
+            time.sleep(self.poll_interval)
+            if self._signature(self._request("GET"), action.kind) != sig:
+                return
 
     def close(self) -> None:
         pass
@@ -175,6 +206,11 @@ class LiveBridge:
             acts.append(_a("proceed", {"action": "proceed"}, "proceed"))
         elif st == "card_select":
             cs = raw.get("card_select") or {}
+            if cs.get("preview_showing") and cs.get("can_confirm"):
+                # A choice is already made and its preview (e.g. upgrade before/after) is shown:
+                # the only way forward is to confirm (or cancel). Selecting again just loops.
+                acts.append(_a("confirm", {"action": "confirm_selection"}, "confirm"))
+                return acts
             for c in cs.get("cards", []):
                 acts.append(_a("select_card", {"action": "select_card", "index": c["index"]},
                                str(c.get("name")), index=c["index"]))

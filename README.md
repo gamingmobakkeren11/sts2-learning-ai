@@ -33,7 +33,23 @@ Slay the Spire 2（Windows Steam 版）を AI が自動プレイし、プレイ�
    .venv\Scripts\activate
    pip install -r requirements.txt
    ```
-3. STS2MCP の Mod を入れる。リリースの `STS2_MCP.dll` と `STS2_MCP.json` をゲームの `mods\` フォルダにコピーし、ゲームの設定で Mod を有効にする。
+3. STS2MCP の Mod を入れる。ゲーム v0.114.0（ベータ）では配布版 0.4.0 が読み込めない（`LobbyPlayer` 型が無いというエラー）ため、元リポジトリのソースに `mod_patches\sts2mcp-0.114.0.patch` を当ててビルドします。
+   ```powershell
+   # 元リポジトリ（Gennadiyev/STS2MCP、MIT）を取得
+   git clone https://github.com/Gennadiyev/STS2MCP C:\work\STS2MCP
+   cd C:\work\STS2MCP
+   # 0.114.0 向けの修正を当てる（このリポジトリの場所に合わせてパスを変える）
+   git apply C:\path\to\sts2-learning-ai\mod_patches\sts2mcp-0.114.0.patch
+   # ゲームの DLL を参照してビルド（ゲームのフォルダは自分の環境に合わせる）
+   dotnet build STS2_MCP.csproj -c Release -o out\STS2_MCP -p:STS2GameDir="C:\Program Files (x86)\Steam\steamapps\common\Slay the Spire 2"
+   ```
+   できた `out\STS2_MCP\STS2_MCP.dll` と、`mod_manifest.json` を `STS2_MCP.json` という名前で、ゲームの `mods\` フォルダにコピーします。ゲームの起動中は DLL を上書きできないので、ゲームを閉じてから入れ替えてください。起動後に設定で Mod を有効にします。
+
+   パッチの内容（2026-07-29 の main、v0.107 対応版に対して）:
+   - ショップの在庫取得と購入を `RunManager.Instance.MerchantSynchronizer` 経由に変更
+   - ロビー情報の `MaxPlayers` / `ConnectedPlayerIds` が無くなったので、`_maxPlayers` フィールドと `PlayerIds` で代用
+
+   ゲームの DLL やビルド済みの Mod DLL はこのリポジトリに含めません。
 
 ## 使い方
 
@@ -55,7 +71,7 @@ python scripts\train_headless.py --cli-dir C:\path\to\sts2-cli --runs 200
 
 - v1 の学習 AI は手作り特徴量の線形モデルです。「ラン終了ごとに学習する」流れの確認用で、強さは期待できません。
 - 次の段階でエンティティのトークン列＋Transformer＋PPO に置き換えます。
-- ゲーム v0.114.0（公開ベータ）での Mod・ヘッドレス実行の動作は未確認です。
+- ゲーム v0.114.0（公開ベータ）では、パッチを当てた Mod で実ゲームの自動プレイを確認済みです（ルール AI で 1 ラン完走）。ヘッドレス実行は未確認です。
 
 ## テスト
 
