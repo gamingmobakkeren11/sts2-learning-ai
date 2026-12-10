@@ -1,0 +1,208 @@
+"""Bridge to the real game through the STS2MCP mod (MIT).
+
+The mod serves ``http://localhost:15526/api/v1/singleplayer``:
+GET returns the current screen, POST ``{"action": ...}`` performs an action.
+API reference: https://github.com/Gennadiyev/STS2MCP/blob/main/docs/raw-simplified.md
+"""
+from __future__ import annotations
+
+import json
+import time
+import urllib.error
+import urllib.request
+from typing import Any
+
+from ..core import (
+    BUNDLE_SELECT, CARD_REWARD, CARD_SELECT, COMBAT, EVENT, GAME_OVER, HAND_SELECT,
+    MAP, MENU, OTHER, RELIC_SELECT, REST, REWARDS, SHOP, TREASURE, Action, Observation,
+)
+
+_SCREEN = {
+    "monster": COMBAT, "elite": COMBAT, "boss": COMBAT,
+    "hand_select": HAND_SELECT, "rewards": REWARDS, "card_reward": CARD_REWARD,
+    "map": MAP, "event": EVENT, "rest_site": REST, "shop": SHOP,
+    "fake_merchant": SHOP, "treasure": TREASURE, "card_select": CARD_SELECT,
+    "bundle_select": BUNDLE_SELECT, "relic_select": RELIC_SELECT,
+    "menu": MENU, "game_over": GAME_OVER,
+}
+
+
+def _a(kind: str, payload: dict[str, Any], label: str = "", **params: Any) -> Action:
+    return Action(kind=kind, params=params, payload=payload, label=label)
+
+
+class LiveBridge:
+    name = "live"
+
+    def __init__(self, base_url: str = "http://localhost:15526", poll_interval: float = 0.3,
+                 settle_timeout: float = 15.0):
+        self.url = base_url.rstrip("/") + "/api/v1/singleplayer"
+        self.poll_interval = poll_interval
+        self.settle_timeout = settle_timeout
+
+    # --- HTTP -----------------------------------------------------------
+    def _request(self, method: str, body: dict | None = None) -> dict:
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(self.url, data=data, method=method,
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            return json.loads(e.read().decode("utf-8") or "{}") | {"status": "error", "http": e.code}
+
+    def health(self) -> bool:
+        try:
+            self._request("GET")
+            return True
+        except (urllib.error.URLError, OSError):
+            return False
+
+    # --- Bridge API -----------------------------------------------------
+    def observe(self) -> Observation:
+        """Poll until the game is on a screen where we can act."""
+        deadline = time.monotonic() + self.settle_timeout
+        while True:
+            raw = self._request("GET")
+            obs = self._parse(raw)
+            if obs.actions or obs.done or time.monotonic() > deadline:
+                return obs
+            time.sleep(self.poll_interval)
+
+    def step(self, action: Action) -> Observation:
+        resp = self._request("POST", action.payload)
+        if resp.get("status") == "error":
+            raise RuntimeError(f"action rejected: {action.payload} -> {resp}")
+        time.sleep(self.poll_interval)
+        return self.observe()
+
+    def close(self) -> None:
+        pass
+
+    # --- Parsing --------------------------------------------------------
+    def _parse(self, raw: dict) -> Observation:
+        st = raw.get("state_type", "unknown")
+        screen = _SCREEN.get(st, OTHER)
+        run = raw.get("run") or {}
+        player = raw.get("player") or {}
+        obs = Observation(screen=screen, act=run.get("act"), floor=run.get("floor"),
+                          hp=player.get("hp"), max_hp=player.get("max_hp"),
+                          gold=player.get("gold"), raw=raw)
+        obs.actions = self._legal_actions(st, raw)
+        if screen == GAME_OVER:
+            # The mod does not report win/loss explicitly; HP > 0 at game over
+            # is used as the victory signal (guess, to be verified in the game).
+            obs.victory = (player.get("hp") or 0) > 0
+        return obs
+
+    def _legal_actions(self, st: str, raw: dict) -> list[Action]:
+        acts: list[Action] = []
+        if st in ("monster", "elite", "boss"):
+            battle = raw.get("battle") or {}
+            if not battle.get("is_play_phase", True) or battle.get("turn") != "player":
+                return []
+            enemies = [e for e in battle.get("enemies", []) if e.get("hp", 0) > 0]
+            for c in (raw.get("player") or {}).get("hand", []):
+                if not c.get("can_play"):
+                    continue
+                if c.get("target_type") == "AnyEnemy":
+                    for ti, e in enumerate(enemies):
+                        acts.append(_a("play_card",
+                                       {"action": "play_card", "card_index": c["index"],
+                                        "target": e["entity_id"]},
+                                       f"{c.get('name')} -> {e.get('name')}",
+                                       card_index=c["index"], target_index=ti))
+                else:
+                    acts.append(_a("play_card", {"action": "play_card", "card_index": c["index"]},
+                                   str(c.get("name")), card_index=c["index"]))
+            acts.append(_a("end_turn", {"action": "end_turn"}, "end turn"))
+        elif st == "hand_select":
+            hs = raw.get("hand_select") or {}
+            for c in hs.get("cards", []):
+                acts.append(_a("select_card", {"action": "combat_select_card", "card_index": c["index"]},
+                               str(c.get("name")), index=c["index"]))
+            if hs.get("can_confirm"):
+                acts.append(_a("confirm", {"action": "combat_confirm_selection"}, "confirm"))
+        elif st == "rewards":
+            rw = raw.get("rewards") or {}
+            for it in rw.get("items", []):
+                acts.append(_a("claim_reward", {"action": "claim_reward", "index": it["index"]},
+                               str(it.get("type")), index=it["index"], reward_type=it.get("type")))
+            if rw.get("can_proceed", True):
+                acts.append(_a("proceed", {"action": "proceed"}, "proceed"))
+        elif st == "card_reward":
+            cr = raw.get("card_reward") or {}
+            for c in cr.get("cards", []):
+                acts.append(_a("pick_card", {"action": "select_card_reward", "card_index": c["index"]},
+                               str(c.get("name")), index=c["index"], card_id=c.get("id")))
+            if cr.get("can_skip", True):
+                acts.append(_a("skip", {"action": "skip_card_reward"}, "skip"))
+        elif st == "map":
+            for n in (raw.get("map") or {}).get("next_options", []):
+                acts.append(_a("choose_map_node", {"action": "choose_map_node", "index": n["index"]},
+                               str(n.get("type")), index=n["index"], node_type=n.get("type")))
+        elif st == "event":
+            ev = raw.get("event") or {}
+            if ev.get("in_dialogue"):
+                acts.append(_a("advance", {"action": "advance_dialogue"}, "advance"))
+            else:
+                for o in ev.get("options", []):
+                    if o.get("is_locked"):
+                        continue
+                    acts.append(_a("choose_option", {"action": "choose_event_option", "index": o["index"]},
+                                   str(o.get("title")), index=o["index"]))
+        elif st == "rest_site":
+            rs = raw.get("rest_site") or {}
+            for o in rs.get("options", []):
+                if o.get("is_enabled", True):
+                    acts.append(_a("choose_option", {"action": "choose_rest_option", "index": o["index"]},
+                                   str(o.get("name")), index=o["index"], option_id=str(o.get("id", "")).lower()))
+            if rs.get("can_proceed"):
+                acts.append(_a("proceed", {"action": "proceed"}, "proceed"))
+        elif st in ("shop", "fake_merchant"):
+            sh = raw.get(st) or raw.get("shop") or {}
+            for it in sh.get("items", []):
+                if it.get("is_stocked") and it.get("can_afford"):
+                    acts.append(_a("buy", {"action": "shop_purchase", "index": it["index"]},
+                                   f"{it.get('category')} {it.get('price')}g", index=it["index"],
+                                   category=it.get("category"), price=it.get("price")))
+            acts.append(_a("proceed", {"action": "proceed"}, "leave"))
+        elif st == "treasure":
+            tr = raw.get("treasure") or {}
+            for r in tr.get("relics", []):
+                acts.append(_a("claim_relic", {"action": "claim_treasure_relic", "index": r["index"]},
+                               str(r.get("name")), index=r["index"]))
+            acts.append(_a("proceed", {"action": "proceed"}, "proceed"))
+        elif st == "card_select":
+            cs = raw.get("card_select") or {}
+            for c in cs.get("cards", []):
+                acts.append(_a("select_card", {"action": "select_card", "index": c["index"]},
+                               str(c.get("name")), index=c["index"]))
+            if cs.get("can_confirm"):
+                acts.append(_a("confirm", {"action": "confirm_selection"}, "confirm"))
+            if cs.get("can_cancel") or cs.get("can_skip"):
+                acts.append(_a("skip", {"action": "cancel_selection"}, "skip"))
+        elif st == "bundle_select":
+            bs = raw.get("bundle_select") or {}
+            if bs.get("preview_showing") or bs.get("can_confirm"):
+                acts.append(_a("confirm", {"action": "confirm_bundle_selection"}, "confirm"))
+            else:
+                for b in bs.get("bundles", []):
+                    acts.append(_a("select_bundle", {"action": "select_bundle", "index": b["index"]},
+                                   f"bundle {b['index']}", index=b["index"]))
+        elif st == "relic_select":
+            rs = raw.get("relic_select") or {}
+            for r in rs.get("relics", []):
+                acts.append(_a("pick_relic", {"action": "select_relic", "index": r["index"]},
+                               str(r.get("name")), index=r["index"]))
+            if rs.get("can_skip", True):
+                acts.append(_a("skip", {"action": "skip_relic_selection"}, "skip"))
+        # menu / game_over / overlay: handled by the runner, not the agent.
+        return acts
+
+    # --- Run control (menu) --------------------------------------------
+    def menu_select(self, option: str, seed: str | None = None) -> dict:
+        body: dict[str, Any] = {"action": "menu_select", "option": option}
+        if seed:
+            body["seed"] = seed
+        return self._request("POST", body)
