@@ -43,6 +43,17 @@ def _cost(card: dict) -> int:
         return 0
 
 
+def _find_dotnet() -> str:
+    found = shutil.which("dotnet")
+    if found:
+        return found
+    for p in (r"C:\Program Files\dotnet\dotnet.exe",
+              os.path.expanduser("~/.dotnet/dotnet"), os.path.expanduser("~/.dotnet-arm64/dotnet")):
+        if os.path.exists(p):
+            return p
+    return "dotnet"
+
+
 class HeadlessBridge:
     name = "headless"
 
@@ -52,16 +63,27 @@ class HeadlessBridge:
         self.character = character
         self.seed = seed
         self.timeout = timeout
-        self.dotnet = dotnet or shutil.which("dotnet") or "dotnet"
+        self.dotnet = dotnet or _find_dotnet()
         self.proc: subprocess.Popen | None = None
         self._lines: queue.Queue[str | None] = queue.Queue()
         self._state: dict = {}
+        # Actions the engine rejected in the current state (cleared when the state changes).
+        self._rejected: set[str] = set()
+        self._errors_in_a_row = 0
 
     # --- process --------------------------------------------------------
     def _start(self) -> None:
-        project = os.path.join(self.cli_dir, "src", "Sts2Headless", "Sts2Headless.csproj")
+        # Run the already-built engine directly: much faster to start than `dotnet run`.
+        built = os.path.join(self.cli_dir, "src", "Sts2Headless", "bin", "Debug", "net9.0",
+                             "Sts2Headless.dll")
+        if os.path.exists(built):
+            cmd = [self.dotnet, built]
+        else:
+            project = os.path.join(self.cli_dir, "src", "Sts2Headless", "Sts2Headless.csproj")
+            cmd = [self.dotnet, "run", "--no-build", "--project", project]
+        self._lines = queue.Queue()
         self.proc = subprocess.Popen(
-            [self.dotnet, "run", "--no-build", "--project", project],
+            cmd,
             cwd=self.cli_dir, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, text=True, bufsize=1, encoding="utf-8",
         )
@@ -92,10 +114,21 @@ class HeadlessBridge:
 
     # --- Bridge API -----------------------------------------------------
     def reset(self, seed: str | None = None) -> Observation:
-        if self.proc is None:
-            self._start()
-        self._state = self._send({"cmd": "start_run", "character": self.character,
-                                  "seed": seed or self.seed or os.urandom(4).hex()})
+        cmd = {"cmd": "start_run", "character": self.character,
+               "seed": seed or self.seed or os.urandom(4).hex()}
+        for attempt in range(2):
+            if self.proc is None or self.proc.poll() is not None:
+                self._start()
+            try:
+                self._state = self._send(cmd)
+                break
+            except Exception:
+                # The engine hung or died during the previous run: restart it once.
+                self.close()
+                if attempt:
+                    raise
+        self._rejected.clear()
+        self._errors_in_a_row = 0
         return self.observe()
 
     def observe(self) -> Observation:
@@ -109,7 +142,20 @@ class HeadlessBridge:
     def step(self, action: Action) -> Observation:
         resp = self._send(action.payload)
         if resp.get("type") == "error":
-            raise RuntimeError(f"action rejected: {action.payload} -> {resp}")
+            # Keep the current state, drop this action from the legal list and let the
+            # agent choose again. Give up only when the engine keeps refusing.
+            self._errors_in_a_row += 1
+            if self._errors_in_a_row > 20:
+                raise RuntimeError(f"action rejected: {action.payload} -> {resp}")
+            self._rejected.add(json.dumps(action.payload, sort_keys=True))
+            return self.observe()
+        self._errors_in_a_row = 0
+        if resp == self._state:
+            # The action was accepted but changed nothing (e.g. a shop service that is no
+            # longer available): treat it like a rejection so the agent cannot loop on it.
+            self._rejected.add(json.dumps(action.payload, sort_keys=True))
+            return self.observe()
+        self._rejected.clear()
         self._state = resp
         return self.observe()
 
@@ -133,7 +179,11 @@ class HeadlessBridge:
                           max_hp=player.get("max_hp"), gold=player.get("gold"), raw=s)
         if screen == GAME_OVER:
             obs.victory = bool(s.get("victory", False))
-        obs.actions = self._legal_actions(decision, s)
+        acts = self._legal_actions(decision, s)
+        if self._rejected:
+            kept = [a for a in acts if json.dumps(a.payload, sort_keys=True) not in self._rejected]
+            acts = kept or [a for a in acts if a.kind in ("end_turn", "proceed", "skip")] or acts
+        obs.actions = acts
         return obs
 
     def _legal_actions(self, d: str, s: dict) -> list[Action]:
@@ -153,6 +203,19 @@ class HeadlessBridge:
                 else:
                     acts.append(_a("play_card", "play_card", {"card_index": c["index"]},
                                    str(c.get("name")), card_index=c["index"]))
+            # Potions (do not cost energy).
+            for p in (s.get("player") or {}).get("potions", []) or []:
+                if p is None or "index" not in p:
+                    continue
+                if p.get("target_type") == "AnyEnemy" and len(enemies) > 1:
+                    for ti, e in enumerate(enemies):
+                        acts.append(_a("use_potion", "use_potion",
+                                       {"potion_index": p["index"], "target_index": ti},
+                                       f"potion {p.get('name')} -> {e.get('name')}",
+                                       potion_index=p["index"], target_index=ti))
+                else:
+                    acts.append(_a("use_potion", "use_potion", {"potion_index": p["index"]},
+                                   f"potion {p.get('name')}", potion_index=p["index"]))
             acts.append(_a("end_turn", "end_turn", label="end turn"))
         elif d == "map_select":
             for i, ch in enumerate(s.get("choices", [])):

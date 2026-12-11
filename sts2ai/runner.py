@@ -12,7 +12,9 @@ from .core import Agent, Observation
 class RunLogger:
     def __init__(self, log_dir: str, meta: dict[str, Any]):
         os.makedirs(log_dir, exist_ok=True)
-        stamp = time.strftime("%Y%m%d-%H%M%S")
+        # Millisecond stamp: headless runs finish in under a second, and a per-second name
+        # made consecutive runs overwrite each other's log.
+        stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{int(time.time() * 1000) % 1000:03d}"
         self.path = os.path.join(log_dir, f"{stamp}-{meta.get('bridge')}-{meta.get('agent')}.jsonl")
         self.f = open(self.path, "w", encoding="utf-8")
         self.write({"type": "meta", **meta})

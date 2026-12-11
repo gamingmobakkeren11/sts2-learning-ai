@@ -1,0 +1,234 @@
+diff --git a/src/GodotStubs/Types.cs b/src/GodotStubs/Types.cs
+index fb9b33f..72c50ab 100644
+--- a/src/GodotStubs/Types.cs
++++ b/src/GodotStubs/Types.cs
+@@ -70,6 +70,27 @@ public struct Variant
+     public static implicit operator float(Variant v) => v._value is float f ? f : 0f;
+     public static implicit operator double(Variant v) => v._value is double d ? d : 0;
+     public static implicit operator string(Variant v) => v._value?.ToString() ?? "";
++
++    // v0.115: sts2.dll calls these during mod/log initialisation (ModHelper.RecordLogPath etc.)
++    public Type VariantType => _value switch
++    {
++        null => Type.Nil, bool => Type.Bool, int or long or ulong => Type.Int,
++        float or double => Type.Float, string => Type.String, _ => Type.Object
++    };
++    public string AsString() => _value?.ToString() ?? "";
++    public bool AsBool() => _value is bool b && b;
++    public double AsDouble() => _value is IConvertible c ? c.ToDouble(null) : 0;
++    public float AsSingle() => _value is IConvertible c ? c.ToSingle(null) : 0f;
++    public int AsInt32() => _value is IConvertible c ? c.ToInt32(null) : 0;
++    public long AsInt64() => _value is IConvertible c ? c.ToInt64(null) : 0;
++    public StringName AsStringName() => _value as StringName ?? new StringName(_value?.ToString() ?? "");
++    public GodotObject? AsGodotObject() => _value as GodotObject;
++    public Vector2 AsVector2() => _value is Vector2 v ? v : default;
++    public byte[] AsByteArray() => _value as byte[] ?? System.Array.Empty<byte>();
++    public static Variant CreateFrom(string value) => new(value);
++    public static explicit operator ulong(Variant v) => v._value is IConvertible c ? c.ToUInt64(null) : 0;
++    public static explicit operator Vector2(Variant v) => v._value is Vector2 x ? x : default;
++    public static explicit operator Color(Variant v) => v._value is Color x ? x : default;
+ }
+ 
+ // Callable - wraps a delegate
+diff --git a/src/Sts2Headless/RunSimulator.cs b/src/Sts2Headless/RunSimulator.cs
+index 1b2c41e..fe061b0 100644
+--- a/src/Sts2Headless/RunSimulator.cs
++++ b/src/Sts2Headless/RunSimulator.cs
+@@ -227,6 +227,7 @@ public class RunSimulator
+     private int _goldBeforeCombat;
+     private int _lastKnownHp;
+     private readonly HeadlessCardSelector _cardSelector = new();
++    private IDisposable? _selectorScope; // v0.115: test-selector scope from CardSelectorStack
+     // Pending bundle selection (Scroll Boxes: pick 1 of N packs)
+     private IReadOnlyList<IReadOnlyList<CardModel>>? _pendingBundles;
+     private TaskCompletionSource<IEnumerable<CardModel>>? _pendingBundleTcs;
+@@ -237,6 +238,15 @@ public class RunSimulator
+         {
+             _loc.Lang = lang;
+             EnsureModelDbInitialized();
++            // v0.115: a finished run leaves RunManager's state set, and SetUpTest then throws
++            // "State is already set". Clear any previous run so several runs can share one
++            // engine process (saves the ~1 s process start per run).
++            try
++            {
++                if (RunManager.Instance.DebugOnlyGetState() != null)
++                    RunManager.Instance.CleanUp(graceful: true);
++            }
++            catch (Exception ex) { Log($"Pre-run CleanUp exception: {ex.Message}"); }
+ 
+             var player = CreatePlayer(character);
+             if (player == null)
+@@ -282,7 +292,7 @@ public class RunSimulator
+             Log("Entered Act 0");
+ 
+             // Register card selector for cards that need player choice
+-            CardSelectCmd.UseSelector(_cardSelector);
++            _selectorScope?.Dispose(); _selectorScope = MegaCrit.Sts2.Core.CardSelection.CardSelectorStack.SetTestSelector(_cardSelector); // v0.115: CardSelectCmd.UseSelector moved to CardSelectorStack (returns a scope; dispose before re-setting)
+             LocPatches._bundleSimRef = this;
+ 
+             // Now we should be at the map — detect decision point
+@@ -526,7 +536,7 @@ public class RunSimulator
+ 
+             CombatManager.Instance.TurnStarted += _ => _turnStarted.Set();
+             CombatManager.Instance.CombatEnded += _ => _combatEnded.Set();
+-            CardSelectCmd.UseSelector(_cardSelector);
++            _selectorScope?.Dispose(); _selectorScope = MegaCrit.Sts2.Core.CardSelection.CardSelectorStack.SetTestSelector(_cardSelector); // v0.115: CardSelectCmd.UseSelector moved to CardSelectorStack (returns a scope; dispose before re-setting)
+             LocPatches._bundleSimRef = this;
+ 
+             var savedRoom = _runState.CurrentRoom;
+@@ -1193,8 +1203,8 @@ public class RunSimulator
+             return Error("buy_card requires 'card_index'");
+ 
+         var idx = Convert.ToInt32(args["card_index"]);
+-        var allEntries = merchantRoom.GetLocalInventory().CharacterCardEntries
+-            .Concat(merchantRoom.GetLocalInventory().ColorlessCardEntries).ToList();
++        var allEntries = RunManager.Instance.MerchantSynchronizer?.GetLocalInventory().CharacterCardEntries
++            .Concat(RunManager.Instance.MerchantSynchronizer?.GetLocalInventory().ColorlessCardEntries).ToList();
+         if (idx < 0 || idx >= allEntries.Count)
+             return Error($"Invalid card index {idx}");
+ 
+@@ -1204,7 +1214,7 @@ public class RunSimulator
+ 
+         try
+         {
+-            entry.OnTryPurchaseWrapper(merchantRoom.GetLocalInventory()).GetAwaiter().GetResult();
++            PurchaseEntry(entry).GetAwaiter().GetResult();
+             _syncCtx.Pump();
+             Log($"Bought card: {entry.CreationResult?.Card?.GetType().Name ?? "?"} for {entry.Cost}g");
+         }
+@@ -1221,7 +1231,7 @@ public class RunSimulator
+             return Error("buy_relic requires 'relic_index'");
+ 
+         var idx = Convert.ToInt32(args["relic_index"]);
+-        var entries = merchantRoom.GetLocalInventory().RelicEntries;
++        var entries = RunManager.Instance.MerchantSynchronizer?.GetLocalInventory().RelicEntries;
+         if (idx < 0 || idx >= entries.Count) return Error($"Invalid relic index {idx}");
+ 
+         var entry = entries[idx];
+@@ -1234,8 +1244,8 @@ public class RunSimulator
+             // Adroit, #80). Run the purchase on a background task and yield as soon as a
+             // pending selection appears so the caller can resolve it; the background task
+             // continues once the selector's TCS is fed by select_cards.
+-            var inv = merchantRoom.GetLocalInventory();
+-            var task = Task.Run(() => entry.OnTryPurchaseWrapper(inv));
++            var inv = RunManager.Instance.MerchantSynchronizer?.GetLocalInventory();
++            var task = Task.Run(() => PurchaseEntry(entry));
+             for (int i = 0; i < 100; i++)
+             {
+                 _syncCtx.Pump();
+@@ -1266,7 +1276,7 @@ public class RunSimulator
+             return Error("buy_potion requires 'potion_index'");
+ 
+         var idx = Convert.ToInt32(args["potion_index"]);
+-        var entries = merchantRoom.GetLocalInventory().PotionEntries;
++        var entries = RunManager.Instance.MerchantSynchronizer?.GetLocalInventory().PotionEntries;
+         if (idx < 0 || idx >= entries.Count) return Error($"Invalid potion index {idx}");
+ 
+         var entry = entries[idx];
+@@ -1275,7 +1285,7 @@ public class RunSimulator
+ 
+         try
+         {
+-            entry.OnTryPurchaseWrapper(merchantRoom.GetLocalInventory()).GetAwaiter().GetResult();
++            PurchaseEntry(entry).GetAwaiter().GetResult();
+             _syncCtx.Pump();
+             Log($"Bought potion: {entry.Model.GetType().Name} for {entry.Cost}g");
+         }
+@@ -1293,14 +1303,14 @@ public class RunSimulator
+         if (_runState?.CurrentRoom is not MerchantRoom merchantRoom)
+             return Error("Not in a shop");
+ 
+-        var removal = merchantRoom.GetLocalInventory().CardRemovalEntry;
+-        if (removal == null) return Error("No card removal available");
++        var removal = RunManager.Instance.MerchantSynchronizer?.GetLocalInventory().CardRemovalEntry;
++        if (removal == null || !removal.IsStocked) return Error("No card removal available");
+         if (player.Gold < removal.Cost) return Error("Not enough gold");
+ 
+         try
+         {
+             // Run on background thread so card selection can pause (same pattern as event options)
+-            var task = Task.Run(() => removal.OnTryPurchaseWrapper(merchantRoom.GetLocalInventory()));
++            var task = Task.Run(() => PurchaseEntry(removal));
+             for (int i = 0; i < 100; i++)
+             {
+                 _syncCtx.Pump();
+@@ -1583,7 +1593,7 @@ public class RunSimulator
+     private Dictionary<string, object?> DoLeaveRoom(Player player)
+     {
+         Log("Leaving room");
+-        try { RunManager.Instance.ProceedFromTerminalRewardsScreen().GetAwaiter().GetResult(); }
++        try { RunManager.Instance.ProceedFromTerminalRewardsScreenAsync().GetAwaiter().GetResult(); }
+         catch { }
+         _syncCtx.Pump();
+         WaitForActionExecutor();
+@@ -1657,7 +1667,7 @@ public class RunSimulator
+             }
+         }
+ 
+-        RunManager.Instance.ProceedFromTerminalRewardsScreen().GetAwaiter().GetResult();
++        RunManager.Instance.ProceedFromTerminalRewardsScreenAsync().GetAwaiter().GetResult();
+         WaitForActionExecutor();
+         return DetectDecisionPoint();
+     }
+@@ -2372,7 +2382,7 @@ public class RunSimulator
+     {
+         try
+         {
+-            RunManager.Instance.ProceedFromTerminalRewardsScreen().GetAwaiter().GetResult();
++            RunManager.Instance.ProceedFromTerminalRewardsScreenAsync().GetAwaiter().GetResult();
+             _syncCtx.Pump();
+         }
+         catch { }
+@@ -2395,7 +2405,7 @@ public class RunSimulator
+             Log($"Event {localEvent?.GetType().Name ?? "null"} finished, proceeding");
+             try
+             {
+-                RunManager.Instance.ProceedFromTerminalRewardsScreen().GetAwaiter().GetResult();
++                RunManager.Instance.ProceedFromTerminalRewardsScreenAsync().GetAwaiter().GetResult();
+                 _syncCtx.Pump();
+             }
+             catch { }
+@@ -2585,9 +2595,14 @@ public class RunSimulator
+         };
+     }
+ 
++    // v0.115: MerchantEntry.OnTryPurchaseWrapper was removed; purchases go through the
++    // run's MerchantSynchronizer (per-player inventories), like the real shop UI.
++    private static Task<bool> PurchaseEntry(MegaCrit.Sts2.Core.Entities.Merchant.MerchantEntry entry)
++        => RunManager.Instance.MerchantSynchronizer.PurchaseLocalEntry(entry);
++
+     private Dictionary<string, object?> ShopState(MerchantRoom merchantRoom, Player player)
+     {
+-        var inv = merchantRoom.GetLocalInventory();
++        var inv = RunManager.Instance.MerchantSynchronizer?.GetLocalInventory();
+         if (inv == null) { ForceToMap(); return MapSelectState(); }
+ 
+         var cards = inv.CharacterCardEntries.Concat(inv.ColorlessCardEntries)
+@@ -2652,7 +2667,7 @@ public class RunSimulator
+             ["is_stocked"] = e.IsStocked,
+         }).ToList();
+ 
+-        var removal = merchantRoom.GetLocalInventory().CardRemovalEntry;
++        var removal = RunManager.Instance.MerchantSynchronizer?.GetLocalInventory().CardRemovalEntry;
+ 
+         return new Dictionary<string, object?>
+         {
+@@ -2662,7 +2677,8 @@ public class RunSimulator
+             ["cards"] = cards,
+             ["relics"] = relics,
+             ["potions"] = potions,
+-            ["card_removal_cost"] = removal?.Cost,
++            // v0.115: hide removal once used (the entry stays in the inventory, unstocked)
++            ["card_removal_cost"] = removal is { IsStocked: true } ? removal.Cost : null,
+             ["player"] = PlayerSummary(player),
+         };
+     }
+@@ -2691,7 +2707,7 @@ public class RunSimulator
+                 // results, then grant them ourselves after the pick resolves (granting inside the
+                 // event — mid action-execution — risks re-entrancy).
+                 List<MegaCrit.Sts2.Core.Entities.TreasureRelicPicking.RelicPickingResult>? awarded = null;
+-                Action<List<MegaCrit.Sts2.Core.Entities.TreasureRelicPicking.RelicPickingResult>> capture = r => awarded = r;
++                Action<List<MegaCrit.Sts2.Core.Entities.TreasureRelicPicking.RelicPickingResult>, bool> capture = (r, _) => awarded = r; // v0.115: event gained a bool argument
+                 relicSync.RelicsAwarded += capture;
+                 try
+                 {

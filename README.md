@@ -63,17 +63,42 @@ python scripts\check_live.py
 python scripts\play_live.py --agent rule --runs 1
 python scripts\play_live.py --agent linear_pg --runs 5   # ランごとに models\linear_pg.json を更新
 
-# 3. ヘッドレスで高速学習（sts2-cli を別途セットアップ）
-python scripts\train_headless.py --cli-dir C:\path\to\sts2-cli --runs 200
+# 3. ヘッドレスで高速学習（sts2-cli を別途セットアップ。下の「ヘッドレス実行のセットアップ」参照）
+python scripts\train_headless.py --cli-dir C:\path\to\sts2-cli --agent linear_pg --runs 200   # models\linear_pg_headless.json を更新
 ```
 
-ログは `logs\`、学習済みモデルは `models\` に保存されます（どちらも git 管理外）。
+ログは `logs\`、学習済みモデルは `models\` に保存されます（どちらも git 管理外）。実ゲーム用（`linear_pg.json`）とヘッドレス用（`linear_pg_headless.json`）は別のファイルです。
+
+## ヘッドレス実行のセットアップ（Windows、ゲーム v0.115.0）
+
+[sts2-cli](https://github.com/wuhao21/sts2-cli)（MIT）は v0.111.0 向けなので、v0.115.0 では `headless_patches\sts2-cli-0.115.0.patch` を当ててからビルドします（commit fec723a に対して作成）。
+
+```bash
+# Git Bash で実行（setup.sh は bash スクリプト。python3 と dotnet が PATH にあること）
+git clone https://github.com/wuhao21/sts2-cli C:/work/sts2-cli
+cd C:/work/sts2-cli
+git apply C:/path/to/sts2-learning-ai/headless_patches/sts2-cli-0.115.0.patch
+# ゲームの DLL を lib/ にコピー → IL パッチ → ビルド（ゲームのフォルダは自分の環境に合わせる）
+./setup.sh "C:/Program Files (x86)/Steam/steamapps/common/Slay the Spire 2/data_sts2_windows_x86_64"
+# 動作確認: Ironclad で 3 ラン（Completed: 3/3 になれば OK）
+python python/play_full_run.py 3 Ironclad
+```
+
+Windows では `python3` が Microsoft Store の案内になっていることがあります。その場合は本物の Python を指す `python3` を PATH に置いてから `setup.sh` を実行してください。ゲームの DLL（`lib\`）はどのリポジトリにも含めません。
+
+パッチの内容:
+- ショップの在庫取得・購入を `RunManager.MerchantSynchronizer` 経由に変更（`OnTryPurchaseWrapper` 廃止への対応）
+- `CardSelectCmd.UseSelector` → `CardSelectorStack.SetTestSelector`（スコープを保持し、次のランの前に解放）
+- `ProceedFromTerminalRewardsScreen` の非同期版への切り替え、宝箱の `RelicsAwarded` イベントの引数追加への対応
+- ゲームの初期化で呼ばれる `Godot.Variant.AsString()` などをスタブに追加
+- 1 つのエンジンプロセスで何ランも続けられるよう、ラン開始前に前のランの状態を片付ける
+- 使い終わったカード削除サービスをショップに出さない（無限ループ防止）
 
 ## 現状と今後
 
 - v1 の学習 AI は手作り特徴量の線形モデルです。「ラン終了ごとに学習する」流れの確認用で、強さは期待できません。
 - 次の段階でエンティティのトークン列＋Transformer＋PPO に置き換えます。
-- ゲーム v0.114.0（公開ベータ）では、パッチを当てた Mod で実ゲームの自動プレイを確認済みです（ルール AI で 1 ラン完走）。v0.115.0 向けパッチはビルドまで確認済みです。ヘッドレス実行は未確認です。
+- ゲーム v0.114.0（公開ベータ）では、パッチを当てた Mod で実ゲームの自動プレイを確認済みです（ルール AI で 1 ラン完走）。v0.115.0 でも実ゲームの自動プレイ（学習 AI で 3 ラン）とヘッドレス実行（1 ラン約 1 秒）を確認済みです。
 
 ## テスト
 

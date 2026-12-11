@@ -15,7 +15,7 @@ SCREENS = [core.COMBAT, core.HAND_SELECT, core.REWARDS, core.CARD_REWARD, core.M
            core.BUNDLE_SELECT, core.RELIC_SELECT, core.OTHER]
 KINDS = ["play_card", "end_turn", "select_card", "confirm", "claim_reward", "proceed",
          "pick_card", "skip", "choose_map_node", "choose_option", "advance", "buy",
-         "claim_relic", "select_bundle", "pick_relic"]
+         "claim_relic", "select_bundle", "pick_relic", "use_potion"]
 NODE_TYPES = ["monster", "elite", "restsite", "shop", "treasure", "unknown", "boss", "event"]
 CARD_TYPES = ["attack", "skill", "power", "status", "curse"]
 SHOP_CATS = ["card", "relic", "potion", "card_removal"]
@@ -49,7 +49,10 @@ def _incoming_damage(enemies: list[dict]) -> float:
     for e in enemies:
         for it in e.get("intents") or []:
             if str(it.get("type", "")).lower().startswith("attack"):
-                # label is e.g. "11" or "5x2"
+                if "damage" in it:  # headless (sts2-cli): {"damage": 11, "hits": 2, "total_damage": 22}
+                    total += _num(it.get("total_damage"), _num(it.get("damage")) * _num(it.get("hits"), 1.0))
+                    continue
+                # live mod: label is e.g. "11" or "5x2"
                 parts = str(it.get("label", "0")).lower().replace("×", "x").split("x")
                 dmg = _num(parts[0])
                 hits = _num(parts[1], 1.0) if len(parts) > 1 else 1.0
