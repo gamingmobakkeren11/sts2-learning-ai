@@ -1,0 +1,267 @@
+diff --git a/McpMod.Actions.cs b/McpMod.Actions.cs
+index 2553f3f..96d5347 100644
+--- a/McpMod.Actions.cs
++++ b/McpMod.Actions.cs
+@@ -363,7 +363,8 @@ public static partial class McpMod
+             if (merchUI?.Inventory != null && !merchUI.Inventory.IsOpen)
+                 merchUI.OpenInventory();
+             // v0.107 split the merchant into per-player inventories; take the local one.
+-            inventory = merchantRoom.GetLocalInventory();
++            // v0.114: per-player inventories moved to RunManager.MerchantSynchronizer.
++            inventory = RunManager.Instance.MerchantSynchronizer?.GetLocalInventory();
+         }
+         else if (player.RunState.CurrentRoom is EventRoom eventRoom
+                  && eventRoom.CanonicalEvent is FakeMerchant
+@@ -414,7 +415,8 @@ public static partial class McpMod
+             return Error($"Not enough gold (need {entry.Cost}, have {player.Gold})");
+ 
+         // Fire-and-forget purchase (same path as AutoSlay)
+-        _ = entry.OnTryPurchaseWrapper(inventory);
++        // v0.114: purchases go through the synchronizer (MP-safe).
++        _ = RunManager.Instance.MerchantSynchronizer.PurchaseLocalEntry(entry);
+ 
+         return new Dictionary<string, object?>
+         {
+@@ -686,6 +688,20 @@ public static partial class McpMod
+             }
+         }
+ 
++        // v0.114: preview confirm buttons kept in private fields (e.g. enchant screen)
++        foreach (var btn in GetReflectedNodes<NConfirmButton>(screen, "PreviewConfirm"))
++        {
++            if (btn.IsEnabled && btn.IsVisibleInTree())
++            {
++                btn.ForceClick();
++                return new Dictionary<string, object?>
++                {
++                    ["status"] = "ok",
++                    ["message"] = "Confirming selection from preview"
++                };
++            }
++        }
++
+         // Try main confirm button
+         var mainConfirm = screen.GetNodeOrNull<NConfirmButton>("Confirm")
+                           ?? screen.GetNodeOrNull<NConfirmButton>("%Confirm");
+@@ -762,6 +778,20 @@ public static partial class McpMod
+             }
+         }
+ 
++        // v0.114: preview cancel buttons kept in private fields (e.g. enchant screen)
++        foreach (var btn in GetReflectedNodes<NBackButton>(screen, "PreviewCancel"))
++        {
++            if (btn.IsEnabled && btn.IsVisibleInTree())
++            {
++                btn.ForceClick();
++                return new Dictionary<string, object?>
++                {
++                    ["status"] = "ok",
++                    ["message"] = "Cancelling preview - returning to card selection"
++                };
++            }
++        }
++
+         // Close the screen entirely
+         var closeButton = screen.GetNodeOrNull<NBackButton>("%Close");
+         if (closeButton is { IsEnabled: true })
+diff --git a/McpMod.Compendium.cs b/McpMod.Compendium.cs
+index 74d6316..7fbbbf0 100644
+--- a/McpMod.Compendium.cs
++++ b/McpMod.Compendium.cs
+@@ -63,11 +63,11 @@ public static partial class McpMod
+             ["id"] = kv.Key.Entry,
+             ["max_ascension"] = kv.Value.MaxAscension,
+             ["preferred_ascension"] = kv.Value.PreferredAscension,
+-            ["total_wins"] = kv.Value.TotalWins,
+-            ["total_losses"] = kv.Value.TotalLosses,
+-            ["fastest_win_time"] = kv.Value.FastestWinTime,
+-            ["best_win_streak"] = kv.Value.BestWinStreak,
+-            ["current_win_streak"] = kv.Value.CurrentWinStreak,
++            ["total_wins"] = kv.Value.StandardStats?.TotalWins,
++            ["total_losses"] = kv.Value.StandardStats?.TotalLosses,
++            ["fastest_win_time"] = kv.Value.StandardStats?.FastestWinTime,
++            ["best_win_streak"] = kv.Value.StandardStats?.BestWinStreak,
++            ["current_win_streak"] = kv.Value.StandardStats?.CurrentWinStreak,
+             ["playtime"] = kv.Value.Playtime
+         }).ToList();
+ 
+@@ -93,11 +93,11 @@ public static partial class McpMod
+                 ["current_score"] = progress.CurrentScore,
+                 ["floors_climbed"] = progress.FloorsClimbed,
+                 ["architect_damage"] = progress.ArchitectDamage,
+-                ["total_wins"] = progress.Wins,
+-                ["total_losses"] = progress.Losses,
+-                ["fastest_victory"] = progress.FastestVictory,
+-                ["best_win_streak"] = progress.BestWinStreak,
+-                ["number_of_runs"] = progress.NumberOfRuns
++                ["total_wins"] = progress.GetTotalNumberOfWins(),
++                ["total_losses"] = progress.GetTotalNumberOfLosses(),
++                ["fastest_victory"] = ProgressFastestVictory(progress),
++                ["best_win_streak"] = ProgressBestWinStreak(progress),
++                ["number_of_runs"] = progress.GetTotalNumberOfRuns()
+             }
+         };
+     }
+diff --git a/McpMod.Helpers.cs b/McpMod.Helpers.cs
+index 3eb9b38..b9a3c50 100644
+--- a/McpMod.Helpers.cs
++++ b/McpMod.Helpers.cs
+@@ -1,3 +1,4 @@
++using System.Linq;
+ using System;
+ using System.Collections.Generic;
+ using System.Net;
+@@ -819,4 +820,34 @@ public static partial class McpMod
+ 
+         return null;
+     }
+-}
++
++    // v0.114: some selection screens (e.g. NDeckEnchantSelectScreen) keep their preview
++    // containers/buttons in private fields under names the mod does not know. Find them by
++    // reflection: any Control field whose name contains "PreviewContainer", and any
++    // button field whose name contains "PreviewConfirm" / "PreviewCancel".
++    internal static List<T> GetReflectedNodes<T>(object screen, string nameContains) where T : class
++    {
++        var result = new List<T>();
++        for (var t = screen.GetType(); t != null && t != typeof(object); t = t.BaseType)
++        {
++            foreach (var f in t.GetFields(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.DeclaredOnly))
++            {
++                if (!f.Name.Contains(nameContains, StringComparison.OrdinalIgnoreCase)) continue;
++                try { if (f.GetValue(screen) is T v) result.Add(v); } catch { }
++            }
++        }
++        return result;
++    }
++
++    // v0.115: ProgressState no longer has FastestVictory / BestWinStreak; stats moved to
++    // per-character, per-mode CharacterModeStats. Derive the old totals from the
++    // singleplayer standard-mode stats of every character.
++    internal static long ProgressFastestVictory(MegaCrit.Sts2.Core.Saves.ProgressState progress)
++    {
++        var times = progress.CharacterStats.Values
++            .Select(s => s.StandardStats?.FastestWinTime ?? 0L).Where(t => t > 0).ToList();
++        return times.Count > 0 ? times.Min() : 0L;
++    }
++
++    internal static long ProgressBestWinStreak(MegaCrit.Sts2.Core.Saves.ProgressState progress)
++        => progress.CharacterStats.Values.Select(s => s.StandardStats?.BestWinStreak ?? 0L).DefaultIfEmpty(0L).Max();}
+diff --git a/McpMod.Profile.cs b/McpMod.Profile.cs
+index d429ba8..7690c07 100644
+--- a/McpMod.Profile.cs
++++ b/McpMod.Profile.cs
+@@ -229,11 +229,11 @@ public static partial class McpMod
+                 ["id"] = kv.Key.Entry,
+                 ["max_ascension"] = stats.MaxAscension,
+                 ["preferred_ascension"] = stats.PreferredAscension,
+-                ["total_wins"] = stats.TotalWins,
+-                ["total_losses"] = stats.TotalLosses,
+-                ["fastest_win_time"] = stats.FastestWinTime,
+-                ["best_win_streak"] = stats.BestWinStreak,
+-                ["current_win_streak"] = stats.CurrentWinStreak,
++                ["total_wins"] = stats.StandardStats?.TotalWins,
++                ["total_losses"] = stats.StandardStats?.TotalLosses,
++                ["fastest_win_time"] = stats.StandardStats?.FastestWinTime,
++                ["best_win_streak"] = stats.StandardStats?.BestWinStreak,
++                ["current_win_streak"] = stats.StandardStats?.CurrentWinStreak,
+                 ["playtime"] = stats.Playtime
+             });
+         }
+@@ -359,11 +359,11 @@ public static partial class McpMod
+         result["current_score"] = progress.CurrentScore;
+         result["floors_climbed"] = progress.FloorsClimbed;
+         result["architect_damage"] = progress.ArchitectDamage;
+-        result["total_wins"] = progress.Wins;
+-        result["total_losses"] = progress.Losses;
+-        result["fastest_victory"] = progress.FastestVictory;
+-        result["best_win_streak"] = progress.BestWinStreak;
+-        result["number_of_runs"] = progress.NumberOfRuns;
++        result["total_wins"] = progress.GetTotalNumberOfWins();
++        result["total_losses"] = progress.GetTotalNumberOfLosses();
++        result["fastest_victory"] = ProgressFastestVictory(progress);
++        result["best_win_streak"] = ProgressBestWinStreak(progress);
++        result["number_of_runs"] = progress.GetTotalNumberOfRuns();
+ 
+         return result;
+     }
+diff --git a/McpMod.SettingsUI.cs b/McpMod.SettingsUI.cs
+index 0e6e44a..148f42b 100644
+--- a/McpMod.SettingsUI.cs
++++ b/McpMod.SettingsUI.cs
+@@ -142,6 +142,7 @@ public static partial class McpMod
+         static void Postfix(NFastModeHoverTip __instance)
+         {
+             if (!IsInInstantModeLine(__instance)) return;
++            try {
+ 
+             // Build a HoverTip with custom strings via reflection
+             // (HoverTip is a record struct; Title/Description have private setters)
+@@ -161,6 +162,8 @@ public static partial class McpMod
+             typeof(NFastModeHoverTip)
+                 .GetField("_hoverTip", BindingFlags.NonPublic | BindingFlags.Instance)
+                 ?.SetValue(__instance, (IHoverTip)boxed);
++            }
++            catch (Exception) { /* v0.115: HoverTip shape changed; keep the game's own tooltip */ }
+         }
+     }
+ }
+diff --git a/McpMod.StateBuilder.cs b/McpMod.StateBuilder.cs
+index 76eee84..9e50ef9 100644
+--- a/McpMod.StateBuilder.cs
++++ b/McpMod.StateBuilder.cs
+@@ -780,7 +780,7 @@ public static partial class McpMod
+                 _ => lobby.NetService.Type.ToString().ToLowerInvariant()
+             },
+             ["game_mode"] = lobby.GameMode.ToString().ToLowerInvariant(),
+-            ["max_players"] = lobby.MaxPlayers,
++            ["max_players"] = typeof(StartRunLobby).GetField("_maxPlayers", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)?.GetValue(lobby),
+             ["ascension"] = lobby.Ascension,
+             ["max_ascension"] = lobby.MaxAscension,
+             ["all_ready"] = lobby.Players.Count > 0 && lobby.Players.All(p => p.isReady),
+@@ -970,7 +970,7 @@ public static partial class McpMod
+             catch { }
+ 
+             info["expected_player_count"] = lobby.Run?.Players?.Count ?? 0;
+-            info["connected_player_count"] = lobby.ConnectedPlayerIds?.Count ?? 0;
++            info["connected_player_count"] = lobby.PlayerIds?.Count() ?? 0;
+ 
+             // LoadRunLobby no longer exposes IsAboutToBeginGame in the public game API,
+             // so derive the same readiness summary from connected players and ready flags.
+@@ -979,7 +979,7 @@ public static partial class McpMod
+             try
+             {
+                 var runPlayers = lobby.Run?.Players;
+-                var connectedPlayerIds = lobby.ConnectedPlayerIds;
++                var connectedPlayerIds = lobby.PlayerIds?.ToHashSet();
+                 aboutToBegin = runPlayers != null
+                     && connectedPlayerIds != null
+                     && runPlayers.Count > 0
+@@ -997,7 +997,7 @@ public static partial class McpMod
+                 {
+                     foreach (var sp in lobby.Run.Players)
+                     {
+-                        bool isConnected = lobby.ConnectedPlayerIds?.Contains(sp.NetId) ?? false;
++                        bool isConnected = lobby.PlayerIds?.Contains(sp.NetId) ?? false;
+                         bool isReady = false;
+                         try { isReady = lobby.IsPlayerReady(sp.NetId); } catch { }
+                         players.Add(new Dictionary<string, object?>
+@@ -1564,7 +1564,7 @@ public static partial class McpMod
+     {
+         var state = new Dictionary<string, object?>();
+ 
+-        var inventory = merchantRoom.GetLocalInventory();
++        var inventory = RunManager.Instance.MerchantSynchronizer?.GetLocalInventory();
+         if (inventory == null)
+         {
+             state["items"] = new List<Dictionary<string, object?>>();
+@@ -1932,7 +1932,8 @@ public static partial class McpMod
+         var previewGeneric = screen.GetNodeOrNull<Godot.Control>("%PreviewContainer");
+         bool previewShowing = (previewSingle?.Visible ?? false)
+                             || (previewMulti?.Visible ?? false)
+-                            || (previewGeneric?.Visible ?? false);
++                            || (previewGeneric?.Visible ?? false)
++                            || GetReflectedNodes<Godot.Control>(screen, "PreviewContainer").Any(c => c.Visible);
+         state["preview_showing"] = previewShowing;
+         if (previewShowing)
+         {

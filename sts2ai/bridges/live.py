@@ -7,6 +7,7 @@ API reference: https://github.com/Gennadiyev/STS2MCP/blob/main/docs/raw-simplifi
 from __future__ import annotations
 
 import json
+import re
 import time
 import urllib.error
 import urllib.request
@@ -39,6 +40,7 @@ class LiveBridge:
         self.url = base_url.rstrip("/") + "/api/v1/singleplayer"
         self.poll_interval = poll_interval
         self.settle_timeout = settle_timeout
+        self._cs_selected = set()
 
     # --- HTTP -----------------------------------------------------------
     def _request(self, method: str, body: dict | None = None) -> dict:
@@ -81,8 +83,55 @@ class LiveBridge:
             time.sleep(self.poll_interval * 2)
             return self.observe()
         self._errors_in_a_row = 0
+        if before.get("state_type") == "card_select" and action.kind in ("select_card", "confirm"):
+            # Grid selection toggles a card but the state JSON does not say which cards are
+            # selected, so there is nothing to wait for: track the selection ourselves.
+            time.sleep(self.poll_interval * 2)
+            if action.kind == "select_card":
+                self._cs_selected.add(action.params.get("index"))
+            else:
+                after = self._request("GET")
+                if self._signature(after, "confirm") == self._signature(before, "confirm"):
+                    # Confirm did nothing: our idea of the selection was wrong. Start over.
+                    self._cs_selected.clear()
+                    self._cs_failed_confirms += 1
+            return self.observe()
         self._wait_for_change(before, action)
         return self.observe()
+
+    # --- card_select bookkeeping ------------------------------------------
+    _cs_key: Any = None
+    _cs_selected: set
+    _cs_failed_confirms: int = 0
+
+    @staticmethod
+    def _needed_count(prompt: str) -> int:
+        m = re.search(r"(\d+)\s*枚", prompt or "") or re.search(r"(?i)choose\s+(\d+)", prompt or "")
+        return int(m.group(1)) if m else 1
+
+    def _card_select_actions(self, cs: dict) -> list[Action]:
+        cards = cs.get("cards", [])
+        key = (cs.get("screen_type"), cs.get("prompt"), tuple(c.get("id") for c in cards))
+        if key != self._cs_key:
+            self._cs_key, self._cs_selected, self._cs_failed_confirms = key, set(), 0
+        acts: list[Action] = []
+        if cs.get("preview_showing") and cs.get("can_confirm"):
+            # A choice is made and its preview (e.g. upgrade before/after) is shown:
+            # the only way forward is to confirm. Selecting again just loops.
+            return [_a("confirm", {"action": "confirm_selection"}, "confirm")]
+        if self._cs_failed_confirms >= 3 and cs.get("can_cancel"):
+            return [_a("skip", {"action": "cancel_selection"}, "skip")]
+        need = min(self._needed_count(cs.get("prompt", "")), len(cards)) or 1
+        if len(self._cs_selected) >= need and cs.get("can_confirm"):
+            return [_a("confirm", {"action": "confirm_selection"}, "confirm")]
+        for c in cards:
+            if c["index"] in self._cs_selected:
+                continue  # selecting again would un-select it
+            acts.append(_a("select_card", {"action": "select_card", "index": c["index"]},
+                           str(c.get("name")), index=c["index"]))
+        if cs.get("can_cancel") or cs.get("can_skip"):
+            acts.append(_a("skip", {"action": "cancel_selection"}, "skip"))
+        return acts
 
     @staticmethod
     def _signature(raw: dict, kind: str) -> Any:
@@ -205,19 +254,7 @@ class LiveBridge:
                                str(r.get("name")), index=r["index"]))
             acts.append(_a("proceed", {"action": "proceed"}, "proceed"))
         elif st == "card_select":
-            cs = raw.get("card_select") or {}
-            if cs.get("preview_showing") and cs.get("can_confirm"):
-                # A choice is already made and its preview (e.g. upgrade before/after) is shown:
-                # the only way forward is to confirm (or cancel). Selecting again just loops.
-                acts.append(_a("confirm", {"action": "confirm_selection"}, "confirm"))
-                return acts
-            for c in cs.get("cards", []):
-                acts.append(_a("select_card", {"action": "select_card", "index": c["index"]},
-                               str(c.get("name")), index=c["index"]))
-            if cs.get("can_confirm"):
-                acts.append(_a("confirm", {"action": "confirm_selection"}, "confirm"))
-            if cs.get("can_cancel") or cs.get("can_skip"):
-                acts.append(_a("skip", {"action": "cancel_selection"}, "skip"))
+            acts.extend(self._card_select_actions(raw.get("card_select") or {}))
         elif st == "bundle_select":
             bs = raw.get("bundle_select") or {}
             if bs.get("preview_showing") or bs.get("can_confirm"):

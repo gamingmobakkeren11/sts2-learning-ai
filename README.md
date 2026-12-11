@@ -33,13 +33,15 @@ Slay the Spire 2（Windows Steam 版）を AI が自動プレイし、プレイ�
    .venv\Scripts\activate
    pip install -r requirements.txt
    ```
-3. STS2MCP の Mod を入れる。ゲーム v0.114.0（ベータ）では配布版 0.4.0 が読み込めない（`LobbyPlayer` 型が無いというエラー）ため、元リポジトリのソースに `mod_patches\sts2mcp-0.114.0.patch` を当ててビルドします。
+3. STS2MCP の Mod を入れる。ゲーム v0.114.0 以降（ベータ）では配布版 0.4.0 が読み込めない（`LobbyPlayer` 型が無いというエラー）ため、元リポジトリのソースにパッチを当ててビルドします。ゲームの版に合わせてパッチを選びます（どちらも元の main に直接当てる累積パッチです）。
+   - v0.115.0: `mod_patches\sts2mcp-0.115.0.patch`（0.114 の修正、エンチャント画面の決定、統計 API の変更に対応）
+   - v0.114.0: `mod_patches\sts2mcp-0.114.0.patch`
    ```powershell
    # 元リポジトリ（Gennadiyev/STS2MCP、MIT）を取得
    git clone https://github.com/Gennadiyev/STS2MCP C:\work\STS2MCP
    cd C:\work\STS2MCP
-   # 0.114.0 向けの修正を当てる（このリポジトリの場所に合わせてパスを変える）
-   git apply C:\path\to\sts2-learning-ai\mod_patches\sts2mcp-0.114.0.patch
+   # ゲームの版に合わせた修正を当てる（このリポジトリの場所に合わせてパスを変える）
+   git apply C:\path\to\sts2-learning-ai\mod_patches\sts2mcp-0.115.0.patch
    # ゲームの DLL を参照してビルド（ゲームのフォルダは自分の環境に合わせる）
    dotnet build STS2_MCP.csproj -c Release -o out\STS2_MCP -p:STS2GameDir="C:\Program Files (x86)\Steam\steamapps\common\Slay the Spire 2"
    ```
@@ -71,7 +73,7 @@ python scripts\train_headless.py --cli-dir C:\path\to\sts2-cli --runs 200
 
 - v1 の学習 AI は手作り特徴量の線形モデルです。「ラン終了ごとに学習する」流れの確認用で、強さは期待できません。
 - 次の段階でエンティティのトークン列＋Transformer＋PPO に置き換えます。
-- ゲーム v0.114.0（公開ベータ）では、パッチを当てた Mod で実ゲームの自動プレイを確認済みです（ルール AI で 1 ラン完走）。ヘッドレス実行は未確認です。
+- ゲーム v0.114.0（公開ベータ）では、パッチを当てた Mod で実ゲームの自動プレイを確認済みです（ルール AI で 1 ラン完走）。v0.115.0 向けパッチはビルドまで確認済みです。ヘッドレス実行は未確認です。
 
 ## テスト
 
