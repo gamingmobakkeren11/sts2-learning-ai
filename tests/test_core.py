@@ -100,3 +100,47 @@ def test_rule_agent_runs_toy():
     env = ToyBridge()
     r = play_run(env, RuleAgent(), env.reset())
     assert r["completed"]
+
+
+def test_reward_tracker():
+    from sts2ai.rewards import RewardTracker
+
+    def ob(screen, hp, max_hp=80, room="Monster", floor=2, done=False, victory=None):
+        o = Observation(screen=screen, act=1, floor=floor, hp=hp, max_hp=max_hp, gold=0,
+                        raw={"context": {"room_type": room}}, victory=victory)
+        if done:
+            o.screen = core.GAME_OVER
+        return o
+
+    t = RewardTracker()
+    t.reset(ob(core.COMBAT, 80))
+    assert abs(t.step(ob(core.COMBAT, 72)) + 0.1) < 1e-6      # lost 8/80 HP
+    assert abs(t.step(ob(core.CARD_REWARD, 72)) - 0.3) < 1e-6  # fight won
+    t.step(ob(core.MAP, 72, floor=3))
+    t.step(ob(core.COMBAT, 72, room="Elite", floor=3))
+    assert abs(t.step(ob(core.CARD_REWARD, 72, room="Elite", floor=3)) - 1.0) < 1e-6
+    assert t.step(ob(core.EVENT, 1, max_hp=1, room="Event", floor=4)) >= -1.0  # max HP cut
+    assert t.step(ob(core.COMBAT, 0, floor=5, done=True, victory=False)) <= -1.0
+    assert t.fights_won == 2 and t.elites == 1
+
+
+def test_ppo_agent_and_update():
+    import torch
+    from sts2ai.agents.ppo import PolicyNet, PPOAgent
+    from sts2ai.ppo_train import behaviour_clone, ppo_update
+
+    obs = LiveBridge()._parse(LIVE_COMBAT)
+    net = PolicyNet(feature_dim())
+    agent = PPOAgent(net=net, sample=True, seed=0)
+    traj = {"X": [], "S": [], "A": [], "LP": [], "V": [], "R": [],
+            "result": {"done": True}}
+    for _ in range(6):
+        i = agent.choose(obs)
+        assert 0 <= i < len(obs.actions)
+        d = agent.last
+        traj["X"].append(d["X"]); traj["S"].append(d["S"]); traj["A"].append(i)
+        traj["LP"].append(d["logp"]); traj["V"].append(d["v"]); traj["R"].append(0.1)
+    behaviour_clone(net, [traj], epochs=1, log=lambda m: None)
+    opt = torch.optim.Adam(net.parameters(), lr=1e-3)
+    st = ppo_update(net, opt, [traj], epochs=1)
+    assert st["steps"] == 6

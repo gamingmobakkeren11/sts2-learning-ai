@@ -17,6 +17,9 @@ Slay the Spire 2（Windows Steam 版）を AI が自動プレイし、プレイ�
 | `sts2ai/features.py` | 状態と行動を数値ベクトルに変換 |
 | `sts2ai/agents/rule_based.py` | ルールベース AI（比較用）とランダム AI |
 | `sts2ai/agents/linear_pg.py` | 学習 AI v1（線形方策＋REINFORCE、ラン終了ごとに更新） |
+| `sts2ai/agents/ppo.py` | 学習 AI v2（合法手ごとにスコアを出す小さなニューラルネット） |
+| `sts2ai/rewards.py` | ステップごとの報酬（戦闘勝利・被ダメージ・エリート/ボス撃破・死亡） |
+| `sts2ai/ppo_train.py` | エンジン並列実行、ルール AI のまね学習、PPO |
 | `sts2ai/runner.py` | 1 ラン実行と JSONL ログ |
 | `scripts/` | 接続確認・実ゲーム自動プレイ・ヘッドレス学習 |
 
@@ -31,6 +34,7 @@ Slay the Spire 2（Windows Steam 版）を AI が自動プレイし、プレイ�
    ```powershell
    python -m venv .venv
    .venv\Scripts\activate
+   pip install torch --index-url https://download.pytorch.org/whl/cpu   # PyTorch（CPU 版）
    pip install -r requirements.txt
    ```
 3. STS2MCP の Mod を入れる。ゲーム v0.114.0 以降（ベータ）では配布版 0.4.0 が読み込めない（`LobbyPlayer` 型が無いというエラー）ため、元リポジトリのソースにパッチを当ててビルドします。ゲームの版に合わせてパッチを選びます（どちらも元の main に直接当てる累積パッチです）。
@@ -65,7 +69,16 @@ python scripts\play_live.py --agent linear_pg --runs 5   # ランごとに model
 
 # 3. ヘッドレスで高速学習（sts2-cli を別途セットアップ。下の「ヘッドレス実行のセットアップ」参照）
 python scripts\train_headless.py --cli-dir C:\path\to\sts2-cli --agent linear_pg --runs 200   # models\linear_pg_headless.json を更新
+
+# 4. ニューラルネット（PPO）をエンジン 8 並列で学習（ルール AI のまね → PPO を 30 分）
+python scripts\train_ppo.py --cli-dir C:\path\to\sts2-cli --workers 8 --minutes 30   # models\ppo_headless.pt
+python scripts\train_ppo.py --cli-dir C:\path\to\sts2-cli --minutes 60 --resume     # 続きから学習
+
+# 5. 学習したネットで実ゲームを自動プレイ（実ゲームでは学習しない）
+python scripts\play_live.py --agent ppo --runs 1
 ```
+
+`train_ppo.py` は、まずルール AI で `--bc-runs` ラン遊んで速度（ラン/分）を測り、その選択をまねるようにネットを初期化します。続いて PPO で `--minutes` 分学習し、最後に確率でなく最もスコアの高い手だけで `--eval-runs` ラン評価します。1 ランごとの結果は `logs\ppo_headless\curve-*.csv`（`total_floor` は幕をまたいだ通算の階）、まとめは `logs\ppo_headless\last_report.json` に残ります。並列数は CPU のコア数までにしてください（1 エンジン ≒ 1 コア）。
 
 ログは `logs\`、学習済みモデルは `models\` に保存されます（どちらも git 管理外）。実ゲーム用（`linear_pg.json`）とヘッドレス用（`linear_pg_headless.json`）は別のファイルです。
 
@@ -93,11 +106,13 @@ Windows では `python3` が Microsoft Store の案内になっていること�
 - ゲームの初期化で呼ばれる `Godot.Variant.AsString()` などをスタブに追加
 - 1 つのエンジンプロセスで何ランも続けられるよう、ラン開始前に前のランの状態を片付ける
 - 使い終わったカード削除サービスをショップに出さない（無限ループ防止）
+- 行動せずに今の状態を読み直す `get_state` コマンドを追加（拒否された操作の後の立て直し用）
 
 ## 現状と今後
 
 - v1 の学習 AI は手作り特徴量の線形モデルです。「ラン終了ごとに学習する」流れの確認用で、強さは期待できません。
-- 次の段階でエンティティのトークン列＋Transformer＋PPO に置き換えます。
+- v2（`train_ppo.py`）はルール AI のまね学習＋PPO です。Ryzen 7 5700X（8 コア）・8 並列で 30 分学習したところ、通算の到達階の平均は 1000 ランごとに 11.2 → 12.6 → 13.9 → 15.5 と伸び、最後の貪欲評価（400 ラン）は平均 17.6 階（2 幕到達 30%）でした。ルール AI は平均 10.7 階（2 幕到達 2%）。勝利はまだありません。
+- 次の段階でエンティティのトークン列＋Transformer に置き換えます。
 - ゲーム v0.114.0（公開ベータ）では、パッチを当てた Mod で実ゲームの自動プレイを確認済みです（ルール AI で 1 ラン完走）。v0.115.0 でも実ゲームの自動プレイ（学習 AI で 3 ラン）とヘッドレス実行（1 ラン約 1 秒）を確認済みです。
 
 ## テスト

@@ -30,8 +30,22 @@ index fb9b33f..72c50ab 100644
  }
  
  // Callable - wraps a delegate
+diff --git a/src/Sts2Headless/Program.cs b/src/Sts2Headless/Program.cs
+index 68d74ca..488316f 100644
+--- a/src/Sts2Headless/Program.cs
++++ b/src/Sts2Headless/Program.cs
+@@ -158,6 +158,9 @@ class Program
+                 var loadLang = cmd.TryGetProperty("lang", out var le) ? (le.GetString() ?? "en") : "en";
+                 return sim.LoadSave(saveJson, loadLang);
+             }
++            case "get_state": // re-read the current decision without acting (used after a rejected action)
++                return sim.GetState();
++
+             case "get_map":
+                 return sim.GetFullMap();
+ 
 diff --git a/src/Sts2Headless/RunSimulator.cs b/src/Sts2Headless/RunSimulator.cs
-index 1b2c41e..fe061b0 100644
+index 1b2c41e..9cce895 100644
 --- a/src/Sts2Headless/RunSimulator.cs
 +++ b/src/Sts2Headless/RunSimulator.cs
 @@ -227,6 +227,7 @@ public class RunSimulator
@@ -170,7 +184,21 @@ index 1b2c41e..fe061b0 100644
          WaitForActionExecutor();
          return DetectDecisionPoint();
      }
-@@ -2372,7 +2382,7 @@ public class RunSimulator
+@@ -1666,6 +1676,13 @@ public class RunSimulator
+ 
+     #region Decision Point Detection
+ 
++    public Dictionary<string, object?> GetState()
++    {
++        if (_runState == null) return Error("No run in progress");
++        try { _syncCtx.Pump(); WaitForActionExecutor(); return DetectDecisionPoint(); }
++        catch (Exception ex) { return Error($"get_state failed: {ex.Message}"); }
++    }
++
+     private Dictionary<string, object?> DetectDecisionPoint()
+     {
+         if (_runState == null)
+@@ -2372,7 +2389,7 @@ public class RunSimulator
      {
          try
          {
@@ -179,7 +207,7 @@ index 1b2c41e..fe061b0 100644
              _syncCtx.Pump();
          }
          catch { }
-@@ -2395,7 +2405,7 @@ public class RunSimulator
+@@ -2395,7 +2412,7 @@ public class RunSimulator
              Log($"Event {localEvent?.GetType().Name ?? "null"} finished, proceeding");
              try
              {
@@ -188,7 +216,7 @@ index 1b2c41e..fe061b0 100644
                  _syncCtx.Pump();
              }
              catch { }
-@@ -2585,9 +2595,14 @@ public class RunSimulator
+@@ -2585,9 +2602,14 @@ public class RunSimulator
          };
      }
  
@@ -204,7 +232,7 @@ index 1b2c41e..fe061b0 100644
          if (inv == null) { ForceToMap(); return MapSelectState(); }
  
          var cards = inv.CharacterCardEntries.Concat(inv.ColorlessCardEntries)
-@@ -2652,7 +2667,7 @@ public class RunSimulator
+@@ -2652,7 +2674,7 @@ public class RunSimulator
              ["is_stocked"] = e.IsStocked,
          }).ToList();
  
@@ -213,7 +241,7 @@ index 1b2c41e..fe061b0 100644
  
          return new Dictionary<string, object?>
          {
-@@ -2662,7 +2677,8 @@ public class RunSimulator
+@@ -2662,7 +2684,8 @@ public class RunSimulator
              ["cards"] = cards,
              ["relics"] = relics,
              ["potions"] = potions,
@@ -223,7 +251,7 @@ index 1b2c41e..fe061b0 100644
              ["player"] = PlayerSummary(player),
          };
      }
-@@ -2691,7 +2707,7 @@ public class RunSimulator
+@@ -2691,7 +2714,7 @@ public class RunSimulator
                  // results, then grant them ourselves after the pick resolves (granting inside the
                  // event — mid action-execution — risks re-entrancy).
                  List<MegaCrit.Sts2.Core.Entities.TreasureRelicPicking.RelicPickingResult>? awarded = null;

@@ -13,6 +13,7 @@ import queue
 import shutil
 import subprocess
 import threading
+import time
 from itertools import combinations
 from typing import Any
 
@@ -82,27 +83,48 @@ class HeadlessBridge:
             project = os.path.join(self.cli_dir, "src", "Sts2Headless", "Sts2Headless.csproj")
             cmd = [self.dotnet, "run", "--no-build", "--project", project]
         self._lines = queue.Queue()
+        # Engine diagnostics (stderr) are dropped unless STS2AI_ENGINE_LOG_DIR is set.
+        log_dir = os.environ.get("STS2AI_ENGINE_LOG_DIR")
+        err = subprocess.DEVNULL
+        if log_dir:
+            os.makedirs(log_dir, exist_ok=True)
+            err = open(os.path.join(log_dir, f"engine-{os.getpid()}-{int(time.time() * 1000)}.log"),
+                       "w", encoding="utf-8")
         self.proc = subprocess.Popen(
             cmd,
             cwd=self.cli_dir, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, text=True, bufsize=1, encoding="utf-8",
+            stderr=err, text=True, bufsize=1, encoding="utf-8",
         )
-        threading.Thread(target=self._pump, daemon=True).start()
+        if err is not subprocess.DEVNULL:
+            err.close()  # the child keeps its own handle
+        # Bind this process's stdout to this queue: an old engine's reader thread must not
+        # push its end-of-stream marker into the queue of the engine that replaced it.
+        threading.Thread(target=self._pump, args=(self.proc, self._lines), daemon=True).start()
         ready = self._read()
         if ready.get("type") != "ready":
             raise RuntimeError(f"headless engine did not start: {ready}")
 
-    def _pump(self) -> None:
-        assert self.proc and self.proc.stdout
-        for line in self.proc.stdout:
-            self._lines.put(line)
-        self._lines.put(None)
+    @staticmethod
+    def _pump(proc: subprocess.Popen, lines: queue.Queue) -> None:
+        assert proc.stdout
+        try:
+            for line in proc.stdout:
+                lines.put(line)
+        except (OSError, ValueError):
+            pass
+        lines.put(None)
 
     def _read(self) -> dict:
         while True:
             line = self._lines.get(timeout=self.timeout)
             if line is None:
-                raise RuntimeError("headless engine exited")
+                code = None
+                if self.proc is not None:
+                    try:
+                        code = self.proc.wait(timeout=5)
+                    except Exception:
+                        pass
+                raise RuntimeError(f"headless engine exited (code {code})")
             if line.startswith("{"):
                 return json.loads(line)
 
@@ -141,7 +163,22 @@ class HeadlessBridge:
 
     def step(self, action: Action) -> Observation:
         resp = self._send(action.payload)
+        for _ in range(10):
+            # The engine's turn transition stalled; retrying is safe (a retried end_turn
+            # is not applied twice) and usually returns the next decision.
+            if resp.get("error_code") != "combat_turn_timeout":
+                break
+            time.sleep(0.2)
+            resp = self._send(action.payload)
         if resp.get("type") == "error":
+            # The state we acted on may be stale (e.g. a selection already resolved):
+            # re-read it, and if it moved on, continue from there.
+            fresh = self._send({"cmd": "get_state"})
+            if fresh.get("type") != "error" and fresh != self._state:
+                self._errors_in_a_row = 0
+                self._rejected.clear()
+                self._state = fresh
+                return self.observe()
             # Keep the current state, drop this action from the legal list and let the
             # agent choose again. Give up only when the engine keeps refusing.
             self._errors_in_a_row += 1

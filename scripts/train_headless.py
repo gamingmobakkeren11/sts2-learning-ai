@@ -12,13 +12,15 @@ from sts2ai.runner import play_run  # noqa: E402
 ap = argparse.ArgumentParser()
 ap.add_argument("--cli-dir", required=True, help="sts2-cli のフォルダ（setup 済み）")
 ap.add_argument("--character", default="Ironclad")
-ap.add_argument("--agent", default="linear_pg", choices=["random", "rule", "linear_pg"])
-ap.add_argument("--model", default="models/linear_pg_headless.json",
-                help="学習モデルの保存先（実ゲーム用の models/linear_pg.json とは分ける）")
+ap.add_argument("--agent", default="linear_pg", choices=["random", "rule", "linear_pg", "ppo"])
+ap.add_argument("--model", default=None,
+                help="既定: linear_pg は models/linear_pg_headless.json、ppo は models/ppo_headless.pt（ppo はここでは学習しない。学習は train_ppo.py）")
 ap.add_argument("--runs", type=int, default=100)
 ap.add_argument("--logs", default="logs/headless")
 args = ap.parse_args()
 
+if args.model is None:
+    args.model = "models/ppo_headless.pt" if args.agent == "ppo" else "models/linear_pg_headless.json"
 agent = make_agent(args.agent, args.model)
 bridge = HeadlessBridge(args.cli_dir, character=args.character)
 wins, floors, t0 = 0, [], time.time()

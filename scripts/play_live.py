@@ -16,8 +16,9 @@ from sts2ai.core import GAME_OVER, MENU  # noqa: E402
 from sts2ai.runner import play_run  # noqa: E402
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--agent", default="rule", choices=["random", "rule", "linear_pg"])
-ap.add_argument("--model", default="models/linear_pg.json")
+ap.add_argument("--agent", default="rule", choices=["random", "rule", "linear_pg", "ppo"])
+ap.add_argument("--model", default=None,
+                help="既定: linear_pg は models/linear_pg.json、ppo は models/ppo_headless.pt")
 ap.add_argument("--runs", type=int, default=1)
 ap.add_argument("--url", default="http://localhost:15526")
 ap.add_argument("--logs", default="logs/live")
@@ -26,6 +27,8 @@ args = ap.parse_args()
 bridge = LiveBridge(args.url)
 if not bridge.health():
     sys.exit("Mod に接続できません。ゲームを Mod 有効で起動してください。")
+if args.model is None:
+    args.model = "models/ppo_headless.pt" if args.agent == "ppo" else "models/linear_pg.json"
 agent = make_agent(args.agent, args.model)
 
 for n in range(args.runs):
