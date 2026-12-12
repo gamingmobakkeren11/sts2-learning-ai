@@ -90,10 +90,13 @@ class LiveBridge:
     name = "live"
 
     def __init__(self, base_url: str = "http://localhost:15526", poll_interval: float = 0.3,
-                 settle_timeout: float = 15.0):
+                 settle_timeout: float = 15.0, idle_timeout: float = 180.0):
         self.url = base_url.rstrip("/") + "/api/v1/singleplayer"
         self.poll_interval = poll_interval
-        self.settle_timeout = settle_timeout
+        self.settle_timeout = settle_timeout  # how long to wait for an action to show
+        # How long to wait for our turn. Enemy turns can take long (slow PC, game paused or in
+        # the background); giving up there would abandon a run that is still going.
+        self.idle_timeout = idle_timeout
         self._cs_selected = set()
         self._memory = RunMemory()
 
@@ -118,7 +121,7 @@ class LiveBridge:
     # --- Bridge API -----------------------------------------------------
     def observe(self) -> Observation:
         """Poll until the game is on a screen where we can act."""
-        deadline = time.monotonic() + self.settle_timeout
+        deadline = time.monotonic() + self.idle_timeout
         while True:
             raw = self._request("GET")
             obs = self._parse(raw)
