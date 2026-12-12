@@ -315,3 +315,15 @@ def test_live_hand_select_any_number_can_pick():
     assert kinds(cards=[card], can_confirm=True) == ["select_card", "skip"]
     assert kinds(cards=[card], can_confirm=False) == ["select_card"]
     assert kinds(cards=[card], can_confirm=True, selected_cards=[card]) == ["confirm"]
+
+
+def test_retry_locked_waits_for_the_file():
+    from sts2ai.agents.ppo import retry_locked
+    calls = []
+
+    def f():
+        calls.append(1)
+        if len(calls) < 3:
+            raise PermissionError
+        return "ok"
+    assert retry_locked(f) == "ok" and len(calls) == 3

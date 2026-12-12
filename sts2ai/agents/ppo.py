@@ -13,6 +13,7 @@ trained model (live game or headless).
 from __future__ import annotations
 
 import os
+import time
 
 import numpy as np
 import torch
@@ -62,16 +63,28 @@ class PolicyNet(nn.Module):
 Net = PolicyNet | EntityNet
 
 
+def retry_locked(f, seconds: float = 60.0):
+    """Run ``f``; while Windows reports the file as in use by another process, try again."""
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            return f()
+        except PermissionError:
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(0.1)
+
+
 def save_model(net: Net, path: str, meta: dict | None = None) -> None:
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     tmp = path + ".tmp"
     torch.save({"version": net.version, **net.config(), "state_dict": net.state_dict(),
                 "meta": meta or {}}, tmp)
-    os.replace(tmp, path)
+    retry_locked(lambda: os.replace(tmp, path))
 
 
 def load_model(path: str) -> tuple[Net, dict]:
-    ck = torch.load(path, map_location="cpu", weights_only=True)
+    ck = retry_locked(lambda: torch.load(path, map_location="cpu", weights_only=True))
     if ck.get("version", 1) == 2:
         net: Net = EntityNet(ck["card_table"], ck["emb"], ck["hidden"])
         if ck["layout"] != net.config()["layout"]:

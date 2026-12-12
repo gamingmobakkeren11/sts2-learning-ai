@@ -18,14 +18,14 @@ import numpy as np
 import torch
 
 from . import features_v2 as fv
-from .agents.ppo import Net, PPOAgent, load_model, save_model
+from .agents.ppo import Net, PPOAgent, load_model, retry_locked, save_model
 from .agents.ppo_v2 import EntityNet
 from .agents.rule_based import RuleAgent
 from .rewards import RewardTracker
 
 GAMMA = 0.99
 LAMBDA = 0.95
-ENGINE_RUNS = 100  # restart an engine after this many runs: it leaks memory (GBs per hour)
+ENGINE_RUNS = 25  # restart an engine after this many runs: it leaks about 6 MB per run
 FLOORS_PER_ACT = 17  # the headless floor counter restarts every act
 
 
@@ -104,8 +104,8 @@ def _worker(wid: int, cli_dir: str, character: str, weights_path: str,
                     out = play_one(bridge, rule, seed, net)
                 else:
                     if ver != version:
-                        net.load_state_dict(torch.load(weights_path, map_location="cpu",
-                                                       weights_only=True)["state_dict"])
+                        net.load_state_dict(retry_locked(lambda: torch.load(
+                            weights_path, map_location="cpu", weights_only=True))["state_dict"])
                         version = ver
                     agent.sample = mode == "sample"
                     out = play_one(bridge, agent, seed)
@@ -326,6 +326,14 @@ def card_table(cli_dir: str, character: str = "Ironclad") -> dict:
         b.close()
 
 
+def keep_awake(on: bool) -> None:
+    """Ask Windows not to sleep while training runs (the display may still turn off).
+    No setting is changed; the request ends with this process."""
+    if os.name == "nt":
+        import ctypes
+        ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | (0x1 if on else 0))
+
+
 def train(cli_dir: str, model_path: str, workers: int = 8, minutes: float = 30.0,
           bc_runs: int = 400, runs_per_iter: int = 64, eval_runs: int = 200,
           character: str = "Ironclad", log_dir: str = "logs/ppo_headless",
@@ -333,6 +341,7 @@ def train(cli_dir: str, model_path: str, workers: int = 8, minutes: float = 30.0
           log=print) -> dict:
     torch.set_num_threads(max(1, min(8, os.cpu_count() or 1)))
     os.makedirs(log_dir, exist_ok=True)
+    keep_awake(True)
     weights_path = os.path.join(os.path.dirname(os.path.abspath(model_path)), "_ppo_workers.pt")
     curve_path = os.path.join(log_dir, f"curve-{time.strftime('%Y%m%d-%H%M%S')}.csv")
     fcsv = open(curve_path, "w", newline="", encoding="utf-8")
@@ -440,6 +449,7 @@ def train(cli_dir: str, model_path: str, workers: int = 8, minutes: float = 30.0
     finally:
         pool.close()
         fcsv.close()
+        keep_awake(False)
         if os.path.exists(weights_path):
             os.remove(weights_path)
     with open(os.path.join(log_dir, "last_report.json"), "w", encoding="utf-8") as f:
