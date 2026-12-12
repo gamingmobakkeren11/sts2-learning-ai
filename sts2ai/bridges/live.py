@@ -32,6 +32,60 @@ def _a(kind: str, payload: dict[str, Any], label: str = "", **params: Any) -> Ac
     return Action(kind=kind, params=params, payload=payload, label=label)
 
 
+class RunMemory:
+    """Remembers what the mod shows only on some screens: the deck, the act boss, the room.
+
+    The mod never lists the deck. At the start of a fight every card is in one of the piles,
+    but pile cards only have a localized name, so names are matched to the ids seen on
+    cards in hand, rewards, shops and selection screens. A name not seen yet keeps id "".
+    """
+
+    def __init__(self) -> None:
+        self.ids: dict[str, str] = {}  # localized name (without "+") -> card id
+        self.deck: list[tuple[str, bool]] = []
+        self.boss: str | None = None
+        self.room = ""
+        self._fight: tuple | None = None
+        self._run: tuple = (0, 0)
+
+    @staticmethod
+    def _name(c: dict) -> tuple[str, bool]:
+        base, plus, _ = str(c.get("name") or "").partition("+")
+        return base.strip(), bool(plus) or bool(c.get("is_upgraded"))
+
+    def update(self, st: str, raw: dict) -> dict[str, Any]:
+        run, player = raw.get("run") or {}, raw.get("player") or {}
+        pos = (run.get("act") or 0, run.get("floor") or 0)
+        if run:
+            if pos < self._run:  # a new run started
+                self.deck, self._fight = [], None
+            if pos[0] != self._run[0]:
+                self.boss = None
+            self._run = pos
+        hand = player.get("hand") or []
+        known = list(hand)
+        for key in ("card_reward", "card_select", "hand_select"):
+            known += (raw.get(key) or {}).get("cards") or []
+        for b in (raw.get("bundle_select") or {}).get("bundles") or []:
+            known += b.get("cards") or []
+        known += [{"id": it.get("card_id"), "name": it.get("card_name")}
+                  for it in (raw.get("shop") or {}).get("items") or [] if it.get("card_id")]
+        for c in known:
+            if c.get("id"):
+                self.ids[self._name(c)[0]] = c["id"]
+        boss = (raw.get("map") or {}).get("boss") or {}
+        self.boss = boss.get("id") or self.boss
+        self.room = st
+        fight = pos if st in ("monster", "elite", "boss") and player.get("draw_pile") is not None \
+            else None
+        if fight and fight != self._fight:
+            self._fight = fight
+            self.deck = [self._name(c) for c in hand + (player.get("draw_pile") or [])
+                         + (player.get("discard_pile") or []) + (player.get("exhaust_pile") or [])]
+        return {"deck": [{"id": self.ids.get(n, ""), "upgraded": up} for n, up in self.deck],
+                "boss": self.boss, "room": self.room}
+
+
 class LiveBridge:
     name = "live"
 
@@ -41,6 +95,7 @@ class LiveBridge:
         self.poll_interval = poll_interval
         self.settle_timeout = settle_timeout
         self._cs_selected = set()
+        self._memory = RunMemory()
 
     # --- HTTP -----------------------------------------------------------
     def _request(self, method: str, body: dict | None = None) -> dict:
@@ -189,6 +244,7 @@ class LiveBridge:
                           hp=player.get("hp"), max_hp=player.get("max_hp"),
                           gold=player.get("gold"), raw=raw)
         obs.actions = self._legal_actions(st, raw)
+        obs.raw = {**raw, "_ai": self._memory.update(st, raw)}
         if screen == GAME_OVER:
             # The mod does not report win/loss explicitly; HP > 0 at game over
             # is used as the victory signal (guess, to be verified in the game).
@@ -215,6 +271,18 @@ class LiveBridge:
                 else:
                     acts.append(_a("play_card", {"action": "play_card", "card_index": c["index"]},
                                    str(c.get("name")), card_index=c["index"]))
+            for q in (raw.get("player") or {}).get("potions") or []:
+                if not q.get("can_use_in_combat") or "slot" not in q:
+                    continue
+                body = {"action": "use_potion", "slot": q["slot"]}
+                if q.get("target_type") == "AnyEnemy":
+                    for ti, e in enumerate(enemies):
+                        acts.append(_a("use_potion", {**body, "target": e["entity_id"]},
+                                       f"potion {q.get('name')} -> {e.get('name')}",
+                                       potion_index=q["slot"], target_index=ti))
+                else:
+                    acts.append(_a("use_potion", body, f"potion {q.get('name')}",
+                                   potion_index=q["slot"]))
             acts.append(_a("end_turn", {"action": "end_turn"}, "end turn"))
         elif st == "hand_select":
             hs = raw.get("hand_select") or {}
@@ -290,6 +358,19 @@ class LiveBridge:
                                str(r.get("name")), index=r["index"]))
             if rs.get("can_skip", True):
                 acts.append(_a("skip", {"action": "skip_relic_selection"}, "skip"))
+        elif st == "crystal_sphere":
+            # Minigame the headless engine cannot run: just open the middle cells first.
+            cs = raw.get("crystal_sphere") or {}
+            w, h = cs.get("grid_width") or 0, cs.get("grid_height") or 0
+            cells = sorted(cs.get("clickable_cells") or [], key=lambda c: (
+                abs(c["x"] - w / 2) + abs(c["y"] - h / 2)))
+            if cs.get("can_proceed"):
+                acts.append(_a("proceed", {"action": "crystal_sphere_proceed"}, "proceed"))
+            else:
+                for c in cells:
+                    acts.append(_a("claim_relic", {"action": "crystal_sphere_click_cell",
+                                                   "x": c["x"], "y": c["y"]},
+                                   f"cell {c['x']},{c['y']}"))
         # menu / game_over / overlay: handled by the runner, not the agent.
         return acts
 

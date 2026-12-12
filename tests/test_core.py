@@ -124,26 +124,80 @@ def test_reward_tracker():
     assert t.fights_won == 2 and t.elites == 1
 
 
-def test_ppo_agent_and_update():
+def test_ppo_agents_and_update():
     import torch
-    from sts2ai.agents.ppo import PolicyNet, PPOAgent
+    from sts2ai.agents.ppo import EntityNet, PolicyNet, PPOAgent
     from sts2ai.ppo_train import behaviour_clone, ppo_update
 
     obs = LiveBridge()._parse(LIVE_COMBAT)
-    net = PolicyNet(feature_dim())
-    agent = PPOAgent(net=net, sample=True, seed=0)
-    traj = {"X": [], "S": [], "A": [], "LP": [], "V": [], "R": [],
-            "result": {"done": True}}
-    for _ in range(6):
-        i = agent.choose(obs)
-        assert 0 <= i < len(obs.actions)
-        d = agent.last
-        traj["X"].append(d["X"]); traj["S"].append(d["S"]); traj["A"].append(i)
-        traj["LP"].append(d["logp"]); traj["V"].append(d["v"]); traj["R"].append(0.1)
-    behaviour_clone(net, [traj], epochs=1, log=lambda m: None)
-    opt = torch.optim.Adam(net.parameters(), lr=1e-3)
-    st = ppo_update(net, opt, [traj], epochs=1)
-    assert st["steps"] == 6
+    for net in (PolicyNet(feature_dim()), EntityNet()):
+        agent = PPOAgent(net=net, sample=True, seed=0)
+        traj = {"X": [], "A": [], "LP": [], "V": [], "R": [], "result": {"done": True}}
+        for _ in range(6):
+            i = agent.choose(obs)
+            assert 0 <= i < len(obs.actions)
+            d = agent.last
+            traj["X"].append(d["x"]); traj["A"].append(i)
+            traj["LP"].append(d["logp"]); traj["V"].append(d["v"]); traj["R"].append(0.1)
+        behaviour_clone(net, [traj], epochs=1, log=lambda m: None)
+        opt = torch.optim.Adam(net.parameters(), lr=1e-3)
+        assert ppo_update(net, opt, [traj], epochs=1)["steps"] == 6
+
+
+TABLE = {"STRIKE_IRONCLAD": {"type": "Attack", "rarity": "Basic", "target": "AnyEnemy", "levels": [
+    {"cost": 1, "stats": {"damage": 6}, "keywords": []},
+    {"cost": 1, "stats": {"damage": 9}, "keywords": []}]}}
+
+
+def test_v2_features_same_in_both_bridges():
+    """The same fight must look the same to the network in the engine and in the real game."""
+    from sts2ai.features_v2 import Encoder
+    live = LiveBridge()._parse({
+        "state_type": "elite", "run": {"act": 2, "floor": 24},
+        "map": {"boss": {"id": "THE_KIN_BOSS"}},
+        "player": {"hp": 40, "max_hp": 80, "gold": 50, "block": 3, "energy": 2,
+                   "relics": [{"id": "BURNING_BLOOD", "name": "x"}],
+                   "potions": [{"id": "FIRE_POTION", "slot": 0, "can_use_in_combat": True,
+                                "target_type": "AnyEnemy", "name": "p"}],
+                   "status": [{"id": "STRENGTH_POWER", "amount": 2}],
+                   "hand": [{"index": 0, "id": "STRIKE_IRONCLAD", "name": "S+", "type": "Attack",
+                             "rarity": "Basic", "cost": "1", "is_upgraded": True,
+                             "target_type": "AnyEnemy", "can_play": True}],
+                   "draw_pile": [], "discard_pile": [], "exhaust_pile": []},
+        "battle": {"round": 3, "turn": "player", "is_play_phase": True, "enemies": [
+            {"entity_id": "BYRDONIS_0", "hp": 10, "max_hp": 80, "block": 0,
+             "status": [{"id": "VULNERABLE_POWER", "amount": 1}],
+             "intents": [{"type": "Attack", "label": "7x2"}]}]}})
+    hb = HeadlessBridge("x")
+    head = hb._parse({
+        "decision": "combat_play", "round": 3, "energy": 2,
+        "context": {"act": 2, "floor": 7, "room_type": "Elite", "boss": {"id": "THE_KIN_BOSS"}},
+        "player": {"hp": 40, "max_hp": 80, "gold": 50, "block": 3,
+                   "relics": [{"id": "BURNING_BLOOD"}],
+                   "potions": [{"id": "FIRE_POTION", "index": 0, "target_type": "AnyEnemy"}],
+                   "deck": [{"id": "CARD.STRIKE_IRONCLAD", "upgraded": True}]},
+        "player_powers": [{"id": "STRENGTH_POWER", "visible": True, "amount": 2}],
+        "hand": [{"index": 0, "id": "CARD.STRIKE_IRONCLAD", "type": "Attack", "rarity": "Basic",
+                  "cost": 1, "upgraded": True, "target_type": "AnyEnemy", "can_play": True,
+                  "stats": {"damage": 11}}],
+        "enemies": [{"index": 0, "id": "BYRDONIS", "hp": 10, "max_hp": 80, "block": 0,
+                     "powers": [{"id": "VULNERABLE_POWER", "visible": True, "amount": 1}],
+                     "intents": [{"type": "Attack", "damage": 7, "hits": 2, "total_damage": 14}]}]})
+    enc = Encoder(TABLE)
+    assert [a.kind for a in live.actions] == [a.kind for a in head.actions]
+    for a, b in zip((*enc.state(live), *enc.actions(live)), (*enc.state(head), *enc.actions(head))):
+        assert np.allclose(a, b)
+    assert enc.actions(live)[0][0][4] == 1  # the only enemy is the target
+
+
+def test_v2_model_round_trip(tmp_path):
+    from sts2ai.agents.ppo import EntityNet, PPOAgent, load_model, save_model
+    path = str(tmp_path / "m.pt")
+    save_model(EntityNet(TABLE), path, {"phase": "test"})
+    net, meta = load_model(path)
+    assert net.version == 2 and net.card_table == TABLE and meta["phase"] == "test"
+    obs = LiveBridge()._parse(LIVE_COMBAT)
+    assert PPOAgent(path=path).choose(obs) == PPOAgent(net=net).choose(obs)
 
 
 def test_live_drops_action_that_changes_nothing():
@@ -166,3 +220,23 @@ def test_floor_scale_matches_between_bridges():
     headless = Observation(screen=core.MAP, act=2, floor=7, hp=1, max_hp=1, gold=0,
                            raw={"context": {}})
     assert floor_in_act(live) == floor_in_act(headless) == 7
+
+
+def test_headless_leaves_unplayable_minigame_event():
+    def state(gold):
+        return {"decision": "event_choice", "event_name": "Crystal Sphere",
+                "context": {"act": 2, "floor": 4}, "player": {"hp": 1, "max_hp": 1, "gold": gold},
+                "options": [{"index": i, "title": t, "text_key": f"CRYSTAL_SPHERE.pages.INITIAL.options.{t}"}
+                            for i, t in enumerate(("UNCOVER_FUTURE", "PAYMENT_PLAN"))]}
+    b = HeadlessBridge("x")
+    b._state, gold = state(100), [100]
+
+    def send(cmd):
+        gold[0] -= 10
+        return state(gold[0])
+    b._send = send
+    obs = b.observe()
+    assert len(obs.actions) == 2
+    obs = b.step(obs.actions[0])
+    assert [a.params["index"] for a in obs.actions] == [1]
+    assert [a.kind for a in b.step(obs.actions[0]).actions] == ["proceed"]

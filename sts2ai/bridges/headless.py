@@ -71,6 +71,9 @@ class HeadlessBridge:
         # Actions the engine rejected in the current state (cleared when the state changes).
         self._rejected: set[str] = set()
         self._errors_in_a_row = 0
+        # How often each event option was taken on the current floor (see _event_loops).
+        self._event_floor: tuple | None = None
+        self._event_count: dict[int, int] = {}
 
     # --- process --------------------------------------------------------
     def _start(self) -> None:
@@ -94,6 +97,8 @@ class HeadlessBridge:
             cmd,
             cwd=self.cli_dir, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=err, text=True, bufsize=1, encoding="utf-8",
+            # Compact: leave out per-card upgrade previews, which nothing here reads.
+            env={**os.environ, "STS2_HEADLESS_COMPACT": "1"},
         )
         if err is not subprocess.DEVNULL:
             err.close()  # the child keeps its own handle
@@ -134,6 +139,15 @@ class HeadlessBridge:
         self.proc.stdin.flush()
         return self._read()
 
+    def card_table(self) -> dict:
+        """Card id -> type, rarity, target and numbers per upgrade level (needs the patch)."""
+        if self.proc is None or self.proc.poll() is not None:
+            self._start()
+        resp = self._send({"cmd": "list_cards"})
+        if not resp.get("cards"):
+            raise RuntimeError(f"engine cannot list cards (old sts2-cli patch?): {resp}")
+        return resp["cards"]
+
     # --- Bridge API -----------------------------------------------------
     def reset(self, seed: str | None = None) -> Observation:
         cmd = {"cmd": "start_run", "character": self.character,
@@ -151,6 +165,7 @@ class HeadlessBridge:
                     raise
         self._rejected.clear()
         self._errors_in_a_row = 0
+        self._event_floor, self._event_count = None, {}
         return self.observe()
 
     def observe(self) -> Observation:
@@ -161,7 +176,30 @@ class HeadlessBridge:
             self._state = self._send({"cmd": "action", "action": "proceed"})
         return self._parse(self._state)
 
+    def _event_loops(self, s: dict, index: int) -> bool:
+        """True when an event option keeps bringing us back to the same event.
+
+        The Crystal Sphere is a minigame the engine cannot play without a screen: its options
+        return to the event (only the gold is gone), which trapped runs until the step limit.
+        Some events repeat on purpose (Slippery Bridge), so others get several tries."""
+        if self._event_floor != self._floor_key(s):
+            return False
+        key = str(((s.get("options") or [{}])[0]).get("text_key") or "")
+        limit = 1 if key.startswith("CRYSTAL_SPHERE.") else 8
+        return self._event_count.get(index, 0) >= limit
+
+    @staticmethod
+    def _floor_key(s: dict) -> tuple:
+        ctx = s.get("context") or {}
+        return ctx.get("act"), ctx.get("floor"), s.get("event_name")
+
     def step(self, action: Action) -> Observation:
+        if self._state.get("decision") == "event_choice" and "index" in action.params:
+            key = self._floor_key(self._state)
+            if key != self._event_floor:
+                self._event_floor, self._event_count = key, {}
+            i = action.params["index"]
+            self._event_count[i] = self._event_count.get(i, 0) + 1
         resp = self._send(action.payload)
         for _ in range(10):
             # The engine's turn transition stalled; retrying is safe (a retried end_turn
@@ -262,6 +300,8 @@ class HeadlessBridge:
         elif d in ("event_choice", "rest_site"):
             for o in s.get("options", []):
                 if o.get("is_locked") or not o.get("is_enabled", True):
+                    continue
+                if d == "event_choice" and self._event_loops(s, o["index"]):
                     continue
                 acts.append(_a("choose_option", "choose_option", {"option_index": o["index"]},
                                str(o.get("title") or o.get("name") or o.get("option_id")),

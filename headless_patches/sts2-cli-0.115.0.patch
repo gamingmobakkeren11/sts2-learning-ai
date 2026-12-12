@@ -31,21 +31,24 @@ index fb9b33f..72c50ab 100644
  
  // Callable - wraps a delegate
 diff --git a/src/Sts2Headless/Program.cs b/src/Sts2Headless/Program.cs
-index 68d74ca..488316f 100644
+index 68d74ca..30ced91 100644
 --- a/src/Sts2Headless/Program.cs
 +++ b/src/Sts2Headless/Program.cs
-@@ -158,6 +158,9 @@ class Program
+@@ -158,6 +158,12 @@ class Program
                  var loadLang = cmd.TryGetProperty("lang", out var le) ? (le.GetString() ?? "en") : "en";
                  return sim.LoadSave(saveJson, loadLang);
              }
 +            case "get_state": // re-read the current decision without acting (used after a rejected action)
 +                return sim.GetState();
 +
++            case "list_cards":
++                return sim.ListCards();
++
              case "get_map":
                  return sim.GetFullMap();
  
 diff --git a/src/Sts2Headless/RunSimulator.cs b/src/Sts2Headless/RunSimulator.cs
-index 1b2c41e..9cce895 100644
+index 1b2c41e..e7defa7 100644
 --- a/src/Sts2Headless/RunSimulator.cs
 +++ b/src/Sts2Headless/RunSimulator.cs
 @@ -227,6 +227,7 @@ public class RunSimulator
@@ -198,7 +201,59 @@ index 1b2c41e..9cce895 100644
      private Dictionary<string, object?> DetectDecisionPoint()
      {
          if (_runState == null)
-@@ -2372,7 +2389,7 @@ public class RunSimulator
+@@ -1694,6 +1711,7 @@ public class RunSimulator
+                     var bkws = card.Keywords?.Where(k => k != CardKeyword.None).Select(k => k.ToString()).ToList();
+                     return new Dictionary<string, object?>
+                     {
++                        ["id"] = card.Id.Entry,
+                         ["name"] = _loc.Card(card.Id.Entry),
+                         ["cost"] = card.EnergyCost?.GetResolved() ?? 0,
+                         ["type"] = card.Type.ToString(),
+@@ -1764,7 +1782,8 @@ public class RunSimulator
+                 {
+                     ["index"] = i,
+                     ["id"] = card.Id.ToString(),
+-                    ["name"] = _loc.Card(card.Id.Entry),
++                    ["id"] = card.Id.Entry,
++                        ["name"] = _loc.Card(card.Id.Entry),
+                     ["cost"] = card.EnergyCost?.GetResolved() ?? 0,
+                     ["type"] = card.Type.ToString(),
+                     ["rarity"] = card.Rarity.ToString(),
+@@ -2081,6 +2100,7 @@ public class RunSimulator
+                 ["type"] = c.Type.ToString(),
+                 ["rarity"] = c.Rarity.ToString(),
+                 ["can_play"] = c.CanPlay(out _, out _),
++                ["upgraded"] = c.IsUpgraded,
+                 ["target_type"] = c.TargetType.ToString(),
+                 ["stats"] = stats.Count > 0 ? stats : null,
+                 ["description"] = _loc.Bilingual("cards", c.Id.Entry + ".description"),
+@@ -2160,7 +2180,8 @@ public class RunSimulator
+                 // Enemy powers
+                 var ePowers = e.Powers?.Select(pw => new Dictionary<string, object?>
+                 {
+-                    ["name"] = _loc.Power(pw.Id.Entry),
++                    ["id"] = pw.Id.Entry, ["visible"] = pw.IsVisible,
++            ["name"] = _loc.Power(pw.Id.Entry),
+                     ["description"] = _loc.Bilingual("powers", pw.Id.Entry + ".description"),
+                     ["amount"] = pw.Amount,
+                 }).ToList();
+@@ -2168,6 +2189,7 @@ public class RunSimulator
+                 return new Dictionary<string, object?>
+                 {
+                     ["index"] = i,
++                    ["id"] = e.Monster?.Id.Entry,
+                     ["name"] = _loc.Monster(e.Monster?.Id.Entry ?? "UNKNOWN"),
+                     ["hp"] = e.CurrentHp,
+                     ["max_hp"] = e.MaxHp,
+@@ -2181,6 +2203,7 @@ public class RunSimulator
+         // Player powers/buffs
+         var playerPowers = player.Creature?.Powers?.Select(pw => new Dictionary<string, object?>
+         {
++            ["id"] = pw.Id.Entry, ["visible"] = pw.IsVisible,
+             ["name"] = _loc.Power(pw.Id.Entry),
+             ["description"] = _loc.Bilingual("powers", pw.Id.Entry + ".description"),
+             ["amount"] = pw.Amount,
+@@ -2372,7 +2395,7 @@ public class RunSimulator
      {
          try
          {
@@ -207,7 +262,7 @@ index 1b2c41e..9cce895 100644
              _syncCtx.Pump();
          }
          catch { }
-@@ -2395,7 +2412,7 @@ public class RunSimulator
+@@ -2395,7 +2418,7 @@ public class RunSimulator
              Log($"Event {localEvent?.GetType().Name ?? "null"} finished, proceeding");
              try
              {
@@ -216,7 +271,7 @@ index 1b2c41e..9cce895 100644
                  _syncCtx.Pump();
              }
              catch { }
-@@ -2585,9 +2602,14 @@ public class RunSimulator
+@@ -2585,9 +2608,14 @@ public class RunSimulator
          };
      }
  
@@ -232,7 +287,30 @@ index 1b2c41e..9cce895 100644
          if (inv == null) { ForceToMap(); return MapSelectState(); }
  
          var cards = inv.CharacterCardEntries.Concat(inv.ColorlessCardEntries)
-@@ -2652,7 +2674,7 @@ public class RunSimulator
+@@ -2620,6 +2648,7 @@ public class RunSimulator
+                 return new Dictionary<string, object?>
+                 {
+                     ["index"] = i,
++                    ["id"] = entry,
+                     ["name"] = _loc.Card(entry),
+                     ["type"] = card?.Type.ToString() ?? "?",
+                     ["rarity"] = card?.Rarity.ToString() ?? "?",
+@@ -2637,6 +2666,7 @@ public class RunSimulator
+         var relics = inv.RelicEntries.Select((e, i) => new Dictionary<string, object?>
+         {
+             ["index"] = i,
++            ["id"] = e.Model?.Id.Entry,
+             ["name"] = _loc.Relic(e.Model?.Id.Entry ?? "?"),
+             ["description"] = _loc.Bilingual("relics", (e.Model?.Id.Entry ?? "?") + ".description"),
+             ["cost"] = e.Cost,
+@@ -2646,13 +2676,14 @@ public class RunSimulator
+         var potions = inv.PotionEntries.Select((e, i) => new Dictionary<string, object?>
+         {
+             ["index"] = i,
++            ["id"] = e.Model?.Id.Entry,
+             ["name"] = _loc.Potion(e.Model?.Id.Entry ?? "?"),
+             ["description"] = _loc.Bilingual("potions", (e.Model?.Id.Entry ?? "?") + ".description"),
+             ["cost"] = e.Cost,
              ["is_stocked"] = e.IsStocked,
          }).ToList();
  
@@ -241,7 +319,7 @@ index 1b2c41e..9cce895 100644
  
          return new Dictionary<string, object?>
          {
-@@ -2662,7 +2684,8 @@ public class RunSimulator
+@@ -2662,7 +2693,8 @@ public class RunSimulator
              ["cards"] = cards,
              ["relics"] = relics,
              ["potions"] = potions,
@@ -251,7 +329,7 @@ index 1b2c41e..9cce895 100644
              ["player"] = PlayerSummary(player),
          };
      }
-@@ -2691,7 +2714,7 @@ public class RunSimulator
+@@ -2691,7 +2723,7 @@ public class RunSimulator
                  // results, then grant them ourselves after the pick resolves (granting inside the
                  // event — mid action-execution — risks re-entrancy).
                  List<MegaCrit.Sts2.Core.Entities.TreasureRelicPicking.RelicPickingResult>? awarded = null;
@@ -260,3 +338,74 @@ index 1b2c41e..9cce895 100644
                  relicSync.RelicsAwarded += capture;
                  try
                  {
+@@ -2869,9 +2901,53 @@ public class RunSimulator
+     }
+ 
+     /// <summary>Compute what a card would look like after upgrading (stats + cost + description).</summary>
++    // STS2_HEADLESS_COMPACT=1 skips costly per-card extras (upgrade previews) for training.
++    private static readonly bool Compact = Environment.GetEnvironmentVariable("STS2_HEADLESS_COMPACT") == "1";
++
++    /// <summary>Base and upgraded numbers of every card, keyed by id (client-side lookup table).</summary>
++    public Dictionary<string, object?> ListCards()
++    {
++        EnsureModelDbInitialized();
++        var cards = new Dictionary<string, object?>();
++        foreach (var model in ModelDb.AllCards)
++        {
++            try
++            {
++                var levels = new List<Dictionary<string, object?>>();
++                var card = model.ToMutable();
++                for (int level = 0; level < 2; level++)
++                {
++                    if (level == 1)
++                    {
++                        if (!card.IsUpgradable) break;
++                        card.UpgradeInternal();
++                        card.FinalizeUpgradeInternal();
++                    }
++                    var stats = new Dictionary<string, object?>();
++                    try { foreach (var dv in card.DynamicVars.Values) stats[dv.Name.ToLowerInvariant()] = (int)dv.BaseValue; } catch { }
++                    levels.Add(new Dictionary<string, object?>
++                    {
++                        ["cost"] = card.EnergyCost?.GetResolved() ?? 0,
++                        ["stats"] = stats,
++                        ["keywords"] = card.Keywords?.Where(k => k != CardKeyword.None).Select(k => k.ToString()).ToList(),
++                    });
++                }
++                cards[model.Id.Entry] = new Dictionary<string, object?>
++                {
++                    ["type"] = model.Type.ToString(),
++                    ["rarity"] = model.Rarity.ToString(),
++                    ["target"] = model.TargetType.ToString(),
++                    ["levels"] = levels,
++                };
++            }
++            catch (Exception ex) { Log($"ListCards {model.Id.Entry}: {ex.Message}"); }
++        }
++        return new Dictionary<string, object?> { ["type"] = "cards", ["cards"] = cards };
++    }
++
+     private Dictionary<string, object?>? GetUpgradedInfo(CardModel card)
+     {
+-        if (!card.IsUpgradable) return null;
++        if (Compact || !card.IsUpgradable) return null;
+         try
+         {
+             var clone = ModelDb.GetById<CardModel>(card.Id).ToMutable();
+@@ -2921,6 +2997,7 @@ public class RunSimulator
+                 try { foreach (var dv in r.DynamicVars.Values) vars[dv.Name] = (int)dv.BaseValue; } catch { }
+                 return new Dictionary<string, object?>
+                 {
++                    ["id"] = r.Id.Entry,
+                     ["name"] = _loc.Relic(r.Id.Entry),
+                     ["description"] = _loc.Bilingual("relics", r.Id.Entry + ".description"),
+                     ["vars"] = vars.Count > 0 ? vars : null,
+@@ -2934,6 +3011,7 @@ public class RunSimulator
+                 return new Dictionary<string, object?>
+                 {
+                     ["index"] = i,
++                    ["id"] = p.Id.Entry,
+                     ["name"] = _loc.Potion(p.Id.Entry),
+                     ["description"] = _loc.Bilingual("potions", p.Id.Entry + ".description"),
+                     ["vars"] = pvars.Count > 0 ? pvars : null,

@@ -17,9 +17,9 @@ import traceback
 import numpy as np
 import torch
 
-from .agents.ppo import PolicyNet, PPOAgent, load_model, save_model
+from .agents.ppo import Net, PPOAgent, load_model, save_model
+from .agents.ppo_v2 import EntityNet
 from .agents.rule_based import RuleAgent
-from .features import feature_dim, featurize, state_features
 from .rewards import RewardTracker
 
 GAMMA = 0.99
@@ -33,9 +33,11 @@ def progress(r: dict) -> int:
 
 
 # ----------------------------------------------------------------------------- workers
-def play_one(bridge, agent, seed: str, max_steps: int = 3000) -> dict:
-    """Play one run and return its trajectory (features, choices, rewards) and result."""
-    X, S, A, LP, V, R = [], [], [], [], [], []
+def play_one(bridge, agent, seed: str, net: Net | None = None, max_steps: int = 1500) -> dict:
+    """Play one run and return its trajectory (features, choices, rewards) and result.
+
+    ``net`` encodes the observations when the agent is not a network (imitation data)."""
+    X, A, LP, V, R = [], [], [], [], []
     tracker = RewardTracker()
     obs = None
     err = ""
@@ -49,10 +51,9 @@ def play_one(bridge, agent, seed: str, max_steps: int = 3000) -> dict:
             i = agent.choose(obs)
             if isinstance(agent, PPOAgent):
                 d = agent.last
-                X.append(d["X"]); S.append(d["S"]); LP.append(d["logp"]); V.append(d["v"])
+                X.append(d["x"]); LP.append(d["logp"]); V.append(d["v"])
             else:
-                X.append(np.stack([featurize(obs, a) for a in obs.actions]))
-                S.append(state_features(obs)); LP.append(0.0); V.append(0.0)
+                X.append(net.encode(obs) if net else None); LP.append(0.0); V.append(0.0)
             A.append(i)
             obs = bridge.step(obs.actions[i])
             R.append(tracker.step(obs))
@@ -63,9 +64,9 @@ def play_one(bridge, agent, seed: str, max_steps: int = 3000) -> dict:
         except Exception:
             pass
     n = len(R)  # an engine error mid-step leaves the last choice without a reward
-    X, S, A, LP, V = X[:n], S[:n], A[:n], LP[:n], V[:n]
+    X, A, LP, V = X[:n], A[:n], LP[:n], V[:n]
     done = bool(obs is not None and obs.done)
-    return {"X": X, "S": S, "A": A, "LP": LP, "V": V, "R": R,
+    return {"X": X, "A": A, "LP": LP, "V": V, "R": R,
             "result": {"victory": bool(obs.victory) if done else False,
                        "act": getattr(obs, "act", None), "floor": getattr(obs, "floor", None),
                        "steps": len(A), "done": done, "return": float(sum(R)),
@@ -79,7 +80,7 @@ def _worker(wid: int, cli_dir: str, character: str, weights_path: str,
     from .bridges.headless import HeadlessBridge
     bridge = HeadlessBridge(cli_dir, character=character)
     rule = RuleAgent()
-    net = PolicyNet(feature_dim())
+    net, _ = load_model(weights_path)
     version = -1
     agent = PPOAgent(net=net, sample=True, seed=wid * 7919 + int(time.time()) % 10000)
     try:
@@ -90,16 +91,16 @@ def _worker(wid: int, cli_dir: str, character: str, weights_path: str,
             mode, ver, seed = task
             try:
                 if mode == "rule":
-                    out = play_one(bridge, rule, seed)
+                    out = play_one(bridge, rule, seed, net)
                 else:
                     if ver != version:
                         net.load_state_dict(torch.load(weights_path, map_location="cpu",
-                                                       weights_only=False)["state_dict"])
+                                                       weights_only=True)["state_dict"])
                         version = ver
                     agent.sample = mode == "sample"
                     out = play_one(bridge, agent, seed)
             except Exception:
-                out = {"X": [], "S": [], "A": [], "LP": [], "V": [], "R": [],
+                out = {"X": [], "A": [], "LP": [], "V": [], "R": [],
                        "result": {"victory": False, "act": None, "floor": None, "steps": 0,
                                   "done": False, "return": 0.0, "fights": 0, "elites": 0,
                                   "bosses": 0, "error": traceback.format_exc()[-300:]}}
@@ -147,16 +148,6 @@ class Pool:
 
 
 # ----------------------------------------------------------------------------- learning
-def _pad(Xs: list[np.ndarray]) -> tuple[torch.Tensor, torch.Tensor]:
-    n = max(len(x) for x in Xs)
-    out = np.zeros((len(Xs), n, Xs[0].shape[1]), dtype=np.float32)
-    mask = np.zeros((len(Xs), n), dtype=bool)
-    for i, x in enumerate(Xs):
-        out[i, :len(x)] = x
-        mask[i, :len(x)] = True
-    return torch.from_numpy(out), torch.from_numpy(mask)
-
-
 def gae(R: list[float], V: list[float], done: bool) -> tuple[np.ndarray, np.ndarray]:
     n = len(R)
     adv = np.zeros(n, dtype=np.float32)
@@ -178,13 +169,12 @@ def discounted(R: list[float]) -> np.ndarray:
     return out
 
 
-def behaviour_clone(net: PolicyNet, outs: list[dict], epochs: int = 8, batch: int = 256,
+def behaviour_clone(net: Net, outs: list[dict], epochs: int = 8, batch: int = 256,
                     lr: float = 1e-3, log=print) -> None:
-    X, S, A, G = [], [], [], []
+    X, A, G = [], [], []
     for o in outs:
-        X += o["X"]; S += o["S"]; A += o["A"]; G += list(discounted(o["R"]))
+        X += o["X"]; A += o["A"]; G += list(discounted(o["R"]))
     n = len(A)
-    S_t = torch.from_numpy(np.stack(S))
     A_t = torch.tensor(A)
     G_t = torch.tensor(G, dtype=torch.float32)
     opt = torch.optim.Adam(net.parameters(), lr=lr)
@@ -194,10 +184,9 @@ def behaviour_clone(net: PolicyNet, outs: list[dict], epochs: int = 8, batch: in
         tot, acc, cnt = 0.0, 0, 0
         for k in range(0, n, batch):
             idx = perm[k:k + batch]
-            xb, mb = _pad([X[i] for i in idx])
-            logits = net.logits(xb, mb)
+            logits, val = net(*net.collate([X[i] for i in idx]))
             ce = torch.nn.functional.cross_entropy(logits, A_t[idx])
-            vl = ((net.values(S_t[idx]) - G_t[idx]) ** 2).mean()
+            vl = ((val - G_t[idx]) ** 2).mean()
             loss = ce + 0.5 * vl
             opt.zero_grad(); loss.backward(); opt.step()
             tot += ce.item() * len(idx)
@@ -206,18 +195,18 @@ def behaviour_clone(net: PolicyNet, outs: list[dict], epochs: int = 8, batch: in
     net.eval()
 
 
-def ppo_update(net: PolicyNet, opt, outs: list[dict], epochs: int = 3, batch: int = 512,
+def ppo_update(net: Net, opt, outs: list[dict], epochs: int = 3, batch: int = 512,
                clip: float = 0.2, ent_coef: float = 0.01, vf_coef: float = 0.5) -> dict:
-    X, S, A, LP, ADV, RET = [], [], [], [], [], []
+    X, A, LP, ADV, RET = [], [], [], [], []
     for o in outs:
         if not o["A"]:
             continue
         adv, ret = gae(o["R"], o["V"], o["result"]["done"])
-        X += o["X"]; S += o["S"]; A += o["A"]; LP += o["LP"]; ADV += list(adv); RET += list(ret)
+        X += o["X"]; A += o["A"]; LP += o["LP"]; ADV += list(adv); RET += list(ret)
     n = len(A)
     if n == 0:
         return {}
-    S_t = torch.from_numpy(np.stack(S)); A_t = torch.tensor(A)
+    A_t = torch.tensor(A)
     LP_t = torch.tensor(LP, dtype=torch.float32)
     ADV_t = torch.tensor(ADV, dtype=torch.float32)
     ADV_t = (ADV_t - ADV_t.mean()) / (ADV_t.std() + 1e-8)
@@ -228,13 +217,15 @@ def ppo_update(net: PolicyNet, opt, outs: list[dict], epochs: int = 3, batch: in
         perm = np.random.permutation(n)
         for k in range(0, n, batch):
             idx = perm[k:k + batch]
-            xb, mb = _pad([X[i] for i in idx])
-            logp_all = torch.log_softmax(net.logits(xb, mb), -1)
+            batch_x = net.collate([X[i] for i in idx])
+            mb = batch_x[-1]
+            logits, val = net(*batch_x)
+            logp_all = torch.log_softmax(logits, -1)
             logp = logp_all.gather(1, A_t[idx].unsqueeze(1)).squeeze(1)
             ratio = torch.exp(logp - LP_t[idx])
             a = ADV_t[idx]
             pl = -torch.min(ratio * a, torch.clamp(ratio, 1 - clip, 1 + clip) * a).mean()
-            vl = ((net.values(S_t[idx]) - RET_t[idx]) ** 2).mean()
+            vl = ((val - RET_t[idx]) ** 2).mean()
             ent = -(logp_all.exp() * logp_all.masked_fill(~mb, 0.0)).sum(-1).mean()
             loss = pl + vf_coef * vl - ent_coef * ent
             opt.zero_grad(); loss.backward()
@@ -248,6 +239,16 @@ def ppo_update(net: PolicyNet, opt, outs: list[dict], epochs: int = 3, batch: in
 
 
 # ----------------------------------------------------------------------------- driver
+def card_table(cli_dir: str, character: str = "Ironclad") -> dict:
+    """Base and upgraded numbers of every card, asked from the headless engine."""
+    from .bridges.headless import HeadlessBridge
+    b = HeadlessBridge(cli_dir, character=character)
+    try:
+        return b.card_table()
+    finally:
+        b.close()
+
+
 def train(cli_dir: str, model_path: str, workers: int = 8, minutes: float = 30.0,
           bc_runs: int = 400, runs_per_iter: int = 64, eval_runs: int = 200,
           character: str = "Ironclad", log_dir: str = "logs/ppo_headless",
@@ -285,7 +286,7 @@ def train(cli_dir: str, model_path: str, workers: int = 8, minutes: float = 30.0
         net, _ = load_model(model_path)
         log(f"{model_path} から再開します")
     else:
-        net = PolicyNet(feature_dim())
+        net = EntityNet(card_table(cli_dir, character))
     save_model(net, weights_path)
     pool = Pool(workers, cli_dir, character, weights_path)
     try:
