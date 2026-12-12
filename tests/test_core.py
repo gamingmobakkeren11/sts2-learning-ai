@@ -240,3 +240,38 @@ def test_headless_leaves_unplayable_minigame_event():
     obs = b.step(obs.actions[0])
     assert [a.params["index"] for a in obs.actions] == [1]
     assert [a.kind for a in b.step(obs.actions[0]).actions] == ["proceed"]
+
+
+def test_live_waits_for_potion_choice_and_repeats_ignored_click():
+    from sts2ai.core import Action
+    from sts2ai.bridges.live import LiveBridge
+    combat = {"state_type": "monster", "player": {"potions": [{"name": "p"}], "hand": []},
+              "battle": {"round": 1, "turn": "player", "is_play_phase": True, "enemies": []}}
+    used = {**combat, "player": {"potions": [], "hand": []}}
+    choose = {"state_type": "card_select", "card_select": {
+        "screen_type": "choose", "prompt": "", "can_skip": True,
+        "cards": [{"index": i, "id": f"C{i}", "name": f"C{i}"} for i in range(3)]}}
+    posts = []
+
+    b = LiveBridge(poll_interval=0.001)
+    b.observe = lambda: b._request("GET")
+    state = {"now": combat, "reads": 0}
+
+    def request(method, body=None):
+        if method == "POST":
+            posts.append(body)
+            if body["action"] == "use_potion":
+                state.update(now=used, reads=0)
+            elif len(posts) >= 3:  # the first click on the opening screen is ignored
+                state["now"] = used
+            return {"status": "ok"}
+        state["reads"] += 1
+        if state["now"] is used and len(posts) == 1 and state["reads"] > 4:
+            state["now"] = choose
+        return state["now"]
+    b._request = request
+    raw = b.step(Action("use_potion", {}, {"action": "use_potion", "slot": 0}, "potion"))
+    assert raw["state_type"] == "card_select"
+    pick = {"action": "select_card", "index": 2}
+    raw = b.step(Action("select_card", {"index": 2}, pick, "C2"))
+    assert raw["state_type"] == "monster" and posts[1:] == [pick, pick]

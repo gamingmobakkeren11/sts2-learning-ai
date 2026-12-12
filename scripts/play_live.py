@@ -5,6 +5,7 @@ Start a single-player run in the game yourself (or be on the main menu with
 learning agent) and the script waits for the next run.
 """
 import argparse
+import json
 import os
 import sys
 import time
@@ -22,13 +23,30 @@ ap.add_argument("--model", default=None,
 ap.add_argument("--runs", type=int, default=1)
 ap.add_argument("--url", default="http://localhost:15526")
 ap.add_argument("--logs", default="logs/live")
+ap.add_argument("--wait", action="store_true", help="ゲームが起動するまで待つ")
+ap.add_argument("--raw-log", help="Mod から受け取った状態をそのまま保存する JSONL（調査用）")
 args = ap.parse_args()
 
 bridge = LiveBridge(args.url)
+if args.wait and not bridge.health():
+    print("ゲームの起動を待っています…", flush=True)
+    while not bridge.health():
+        time.sleep(3.0)
 if not bridge.health():
     sys.exit("Mod に接続できません。ゲームを Mod 有効で起動してください。")
 if args.model is None:
     args.model = "models/ppo_headless.pt" if args.agent == "ppo" else "models/linear_pg.json"
+if args.raw_log:
+    raw_file = open(args.raw_log, "a", encoding="utf-8")
+    plain_observe = bridge.observe
+
+    def observe():
+        obs = plain_observe()
+        if obs.screen != MENU:
+            raw_file.write(json.dumps(obs.raw, ensure_ascii=False) + "\n")
+            raw_file.flush()
+        return obs
+    bridge.observe = observe
 agent = make_agent(args.agent, args.model)
 
 for n in range(args.runs):

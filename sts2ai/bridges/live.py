@@ -145,6 +145,10 @@ class LiveBridge:
             time.sleep(self.poll_interval * 2)
             return self.observe()
         self._errors_in_a_row = 0
+        if (action.kind == "select_card" and before.get("state_type") == "card_select"
+                and (before.get("card_select") or {}).get("screen_type") == "choose"):
+            self._pick_one(before, action)
+            return self.observe()
         if before.get("state_type") == "card_select" and action.kind in ("select_card", "confirm"):
             # Grid selection toggles a card but the state JSON does not say which cards are
             # selected, so there is nothing to wait for: track the selection ourselves.
@@ -163,7 +167,33 @@ class LiveBridge:
             if key != self._noop_key:
                 self._noop_key, self._noop_actions = key, set()
             self._noop_actions.add(json.dumps(action.payload, sort_keys=True))
+        elif action.kind == "use_potion":
+            # The potion leaves the belt before its card choice opens. Acting in between
+            # (e.g. ending the turn) wastes the potion, so give the screen time to appear.
+            deadline = time.monotonic() + self.potion_delay
+            while time.monotonic() < deadline:
+                if self._request("GET").get("state_type") != before.get("state_type"):
+                    break
+                time.sleep(self.poll_interval)
         return self.observe()
+
+    potion_delay = 2.0  # seconds
+
+    def _pick_one(self, before: dict, action: Action) -> None:
+        """Pick on a "choose a card" screen: one click takes the card and closes the screen.
+        Clicks are ignored while the screen is still opening, so repeat the same click until
+        it closes (the agent must not see the screen again and choose something else)."""
+        def same(raw: dict) -> bool:
+            return (raw.get("state_type") == "card_select"
+                    and raw.get("card_select") == before.get("card_select"))
+        for attempt in range(5):
+            if attempt:
+                self._request("POST", action.payload)
+            deadline = time.monotonic() + max(self.poll_interval * 5, 0.01)
+            while time.monotonic() < deadline:
+                time.sleep(self.poll_interval)
+                if not same(self._request("GET")):
+                    return
 
     # Actions that changed nothing on the state identified by _noop_key.
     _noop_key: str | None = None
