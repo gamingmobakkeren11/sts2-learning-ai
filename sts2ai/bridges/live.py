@@ -319,11 +319,18 @@ class LiveBridge:
             acts.append(_a("end_turn", {"action": "end_turn"}, "end turn"))
         elif st == "hand_select":
             hs = raw.get("hand_select") or {}
-            for c in hs.get("cards", []):
-                acts.append(_a("select_card", {"action": "combat_select_card", "card_index": c["index"]},
-                               str(c.get("name")), index=c["index"]))
-            if hs.get("can_confirm"):
-                acts.append(_a("confirm", {"action": "combat_confirm_selection"}, "confirm"))
+            confirm = {"action": "combat_confirm_selection"}
+            if hs.get("can_confirm") and (hs.get("selected_cards") or not hs.get("cards")):
+                acts.append(_a("confirm", confirm, "confirm"))
+            else:
+                for c in hs.get("cards", []):
+                    acts.append(_a("select_card",
+                                   {"action": "combat_select_card", "card_index": c["index"]},
+                                   str(c.get("name")), index=c["index"]))
+                if hs.get("can_confirm"):
+                    # "Any number of cards" (Gambler's Brew): confirming now takes none. The
+                    # engine offers this as "skip", so the network chooses the same way here.
+                    acts.append(_a("skip", confirm, "select none"))
         elif st == "rewards":
             rw = raw.get("rewards") or {}
             for it in rw.get("items", []):

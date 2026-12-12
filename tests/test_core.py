@@ -303,3 +303,15 @@ def test_open_potions_raises_only_early_potions():
     open_potions(net, [{"X": [can, cannot] * 32}], share=0.6, epochs=80, lr=1e-3,
                  log=lambda m: None)
     assert prob(can) > 0.5 and abs(prob(cannot) - before) < 0.1
+
+
+def test_live_hand_select_any_number_can_pick():
+    def kinds(**hs):
+        raw = {"state_type": "hand_select", "run": {"act": 1, "floor": 3},
+               "player": {"hp": 9, "max_hp": 9, "hand": []},
+               "hand_select": {"mode": "simple_select", "prompt": "", **hs}}
+        return [a.kind for a in LiveBridge()._parse(raw).actions]
+    card = {"index": 0, "id": "BASH", "name": "B"}
+    assert kinds(cards=[card], can_confirm=True) == ["select_card", "skip"]
+    assert kinds(cards=[card], can_confirm=False) == ["select_card"]
+    assert kinds(cards=[card], can_confirm=True, selected_cards=[card]) == ["confirm"]
