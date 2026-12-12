@@ -17,6 +17,7 @@ import traceback
 import numpy as np
 import torch
 
+from . import features_v2 as fv
 from .agents.ppo import Net, PPOAgent, load_model, save_model
 from .agents.ppo_v2 import EntityNet
 from .agents.rule_based import RuleAgent
@@ -39,6 +40,7 @@ def play_one(bridge, agent, seed: str, net: Net | None = None, max_steps: int = 
     ``net`` encodes the observations when the agent is not a network (imitation data)."""
     X, A, LP, V, R = [], [], [], [], []
     tracker = RewardTracker()
+    potions = early = 0  # potions used; of these, while a card could still be played
     obs = None
     err = ""
     try:
@@ -55,6 +57,9 @@ def play_one(bridge, agent, seed: str, net: Net | None = None, max_steps: int = 
             else:
                 X.append(net.encode(obs) if net else None); LP.append(0.0); V.append(0.0)
             A.append(i)
+            if obs.actions[i].kind == "use_potion":
+                potions += 1
+                early += any(a.kind == "play_card" for a in obs.actions)
             obs = bridge.step(obs.actions[i])
             R.append(tracker.step(obs))
     except Exception as e:  # engine hiccup: keep what we have, restart the engine next run
@@ -71,7 +76,8 @@ def play_one(bridge, agent, seed: str, net: Net | None = None, max_steps: int = 
                        "act": getattr(obs, "act", None), "floor": getattr(obs, "floor", None),
                        "steps": len(A), "done": done, "return": float(sum(R)),
                        "fights": tracker.fights_won, "elites": tracker.elites,
-                       "bosses": tracker.bosses, "error": err}}
+                       "bosses": tracker.bosses, "error": err,
+                       "potions": potions, "potions_early": early}}
 
 
 def _worker(wid: int, cli_dir: str, character: str, weights_path: str,
@@ -195,6 +201,73 @@ def behaviour_clone(net: Net, outs: list[dict], epochs: int = 8, batch: int = 25
     net.eval()
 
 
+_PLAY, _POTION = fv.KINDS.index("play_card"), fv.KINDS.index("use_potion")
+
+
+def early_potions(x: tuple) -> np.ndarray:
+    """Mask of the potion actions of an encoded v2 state where a card can still be played."""
+    kinds = x[3]
+    return (kinds[:, _POTION] > 0) & bool((kinds[:, _PLAY] > 0).any())
+
+
+def open_potions(net: EntityNet, outs: list[dict], share: float = 0.1, epochs: int = 3,
+                 batch: int = 512, lr: float = 1e-4, log=print) -> None:
+    """Make the network try potions while it still has cards to play.
+
+    The rule AI it imitated only drinks when nothing else is left, and the copied habit is so
+    strong that sampling never tries anything else, so PPO cannot correct it. Here the network
+    learns its own choices again, except that those states give ``share`` of the probability to
+    the potions. Whether it pays off is then up to PPO."""
+    X = [x for o in outs for x in o["X"]]
+    early = [early_potions(x) for x in X]
+    net.eval()
+    P, V = [], []
+    with torch.no_grad():
+        for k in range(0, len(X), batch):
+            logits, val = net(*net.collate(X[k:k + batch]))
+            p = torch.softmax(logits, -1)
+            for j in range(len(p)):
+                e = early[k + j]
+                t = p[j, :len(e)].clone()
+                m = torch.from_numpy(e)
+                if e.any() and float(t[m].sum()) < share:
+                    t = t * (1 - share)
+                    t[m] += share / int(e.sum())
+                    t = t / t.sum()
+                P.append(t)
+            V.append(val)
+    V = torch.cat(V)
+
+    def early_mass() -> float:
+        ids = [i for i, e in enumerate(early) if e.any()][:2000]
+        if not ids:
+            return 0.0
+        with torch.no_grad():
+            p = torch.softmax(net(*net.collate([X[i] for i in ids]))[0], -1)
+        return float(np.mean([p[j, :len(early[i])][torch.from_numpy(early[i])].sum().item()
+                              for j, i in enumerate(ids)]))
+    log(f"ポーションを先に使う確率: 調整前 {early_mass():.2%}"
+        f"（対象 {sum(e.any() for e in early)} / {len(X)} 手）")
+    opt = torch.optim.Adam(net.parameters(), lr=lr)
+    net.train()
+    for ep in range(epochs):
+        perm, tot = np.random.permutation(len(X)), 0.0
+        for k in range(0, len(X), batch):
+            idx = perm[k:k + batch]
+            logits, val = net(*net.collate([X[i] for i in idx]))
+            T = torch.zeros_like(logits)
+            for j, i in enumerate(idx):
+                T[j, :len(P[i])] = P[i]
+            logp = torch.log_softmax(logits, -1)
+            kl = (T * (torch.log(T.clamp(min=1e-12)) - logp)).sum(-1).mean()
+            loss = kl + 0.5 * ((val - V[idx]) ** 2).mean()
+            opt.zero_grad(); loss.backward(); opt.step()
+            tot += kl.item() * len(idx)
+        log(f"  調整 {ep + 1}/{epochs}: 目標との差 (KL) {tot / len(X):.4f}")
+    net.eval()
+    log(f"ポーションを先に使う確率: 調整後 {early_mass():.2%}")
+
+
 def ppo_update(net: Net, opt, outs: list[dict], epochs: int = 3, batch: int = 512,
                clip: float = 0.2, ent_coef: float = 0.01, vf_coef: float = 0.5) -> dict:
     X, A, LP, ADV, RET = [], [], [], [], []
@@ -252,7 +325,8 @@ def card_table(cli_dir: str, character: str = "Ironclad") -> dict:
 def train(cli_dir: str, model_path: str, workers: int = 8, minutes: float = 30.0,
           bc_runs: int = 400, runs_per_iter: int = 64, eval_runs: int = 200,
           character: str = "Ironclad", log_dir: str = "logs/ppo_headless",
-          resume: bool = False, log=print) -> dict:
+          resume: bool = False, init: str | None = None, open_potion_runs: int = 0,
+          log=print) -> dict:
     torch.set_num_threads(max(1, min(8, os.cpu_count() or 1)))
     os.makedirs(log_dir, exist_ok=True)
     weights_path = os.path.join(os.path.dirname(os.path.abspath(model_path)), "_ppo_workers.pt")
@@ -260,7 +334,7 @@ def train(cli_dir: str, model_path: str, workers: int = 8, minutes: float = 30.0
     fcsv = open(curve_path, "w", newline="", encoding="utf-8")
     cw = csv.writer(fcsv)
     cw.writerow(["n", "phase", "act", "floor", "total_floor", "victory", "steps", "return", "fights",
-                 "elites", "bosses", "error"])
+                 "elites", "bosses", "error", "potions", "potions_early"])
     counts = {"n": 0}
 
     def record(phase):
@@ -270,7 +344,7 @@ def train(cli_dir: str, model_path: str, workers: int = 8, minutes: float = 30.0
             cw.writerow([counts["n"], phase, r["act"], r["floor"], progress(r), int(r["victory"]),
                          r["steps"],
                          round(r["return"], 3), r["fights"], r["elites"], r["bosses"],
-                         r["error"][:120]])
+                         r["error"][:120], r.get("potions", 0), r.get("potions_early", 0)])
         return f
 
     def summary(outs):
@@ -279,12 +353,18 @@ def train(cli_dir: str, model_path: str, workers: int = 8, minutes: float = 30.0
         errs = sum(1 for o in outs if o["result"]["error"])
         return {"runs": len(outs), "avg_floor": float(np.mean(fl)) if fl else 0.0,
                 "max_floor": int(max(fl)) if fl else 0, "win_rate": wins / max(1, len(outs)),
-                "errors": errs}
+                "errors": errs,
+                "potions": sum(o["result"].get("potions", 0) for o in outs),
+                "potions_early": sum(o["result"].get("potions_early", 0) for o in outs)}
 
     report: dict = {"curve_csv": curve_path}
-    if resume and os.path.exists(model_path):
-        net, _ = load_model(model_path)
-        log(f"{model_path} から再開します")
+    start = init or (model_path if resume else None)
+    if init and not os.path.exists(init):
+        raise FileNotFoundError(init)
+    resume = bool(start and os.path.exists(start))
+    if resume:
+        net, _ = load_model(start)
+        log(f"{start} から再開します")
     else:
         net = EntityNet(card_table(cli_dir, character))
     save_model(net, weights_path)
@@ -305,6 +385,11 @@ def train(cli_dir: str, model_path: str, workers: int = 8, minutes: float = 30.0
             report["bc_eval"] = summary(outs)
             log(f"まね学習後（貪欲）{eval_runs} ラン: 平均 {report['bc_eval']['avg_floor']:.1f} 階、"
                 f"勝率 {report['bc_eval']['win_rate']:.1%}")
+
+        if open_potion_runs > 0:
+            outs = pool.run("sample", open_potion_runs, ver=1, on_result=record("open_potions"))
+            open_potions(net, outs, log=log)
+            save_model(net, model_path, {"phase": "open_potions"})
 
         # 2. PPO until the time budget is used
         opt = torch.optim.Adam(net.parameters(), lr=3e-4)
@@ -327,9 +412,12 @@ def train(cli_dir: str, model_path: str, workers: int = 8, minutes: float = 30.0
                 log(f"PPO {blocks[-1]['runs']}: 平均 {blocks[-1]['avg_floor']:.2f} 階、"
                     f"勝率 {blocks[-1]['win_rate']:.1%}（{blocks[-1]['minutes']:.1f} 分）")
             last = all_ppo[-runs_per_iter:]
+            pot = max(1, sum(r.get("potions", 0) for r in last))
+            early = sum(r.get("potions_early", 0) for r in last) / pot
             log(f"  iter {ver - 1}: {len(all_ppo)} ラン, 直近平均 "
                 f"{np.mean([progress(r) for r in last]):.1f} 階, "
-                f"ent {st.get('ent', 0):.2f} kl {st.get('kl', 0):.3f} vl {st.get('vl', 0):.2f}")
+                f"ent {st.get('ent', 0):.2f} kl {st.get('kl', 0):.3f} vl {st.get('vl', 0):.2f} "
+                f"先にポーション {early:.0%}")
         report["ppo_runs"] = len(all_ppo)
         report["ppo_minutes"] = (time.time() - t0) / 60
         report["blocks"] = blocks

@@ -24,10 +24,14 @@ if __name__ == "__main__":
     ap.add_argument("--eval-runs", type=int, default=200)
     ap.add_argument("--model", default="models/ppo_headless.pt")
     ap.add_argument("--resume", action="store_true", help="--model から PPO を続ける（まね学習は省略）")
+    ap.add_argument("--init", help="別のモデルから PPO を始める（--model に保存し、元は変えない）")
+    ap.add_argument("--open-potion-runs", type=int, default=0,
+                    help="PPO の前に、ポーションを先に使う手も試すように調整するためのラン数")
     ap.add_argument("--logs", default="logs/ppo_headless")
     args = ap.parse_args()
     rep = train(args.cli_dir, args.model, workers=args.workers, minutes=args.minutes,
                 bc_runs=args.bc_runs, runs_per_iter=args.runs_per_iter,
                 eval_runs=args.eval_runs, character=args.character, log_dir=args.logs,
-                resume=args.resume, log=lambda m: print(m, flush=True))
+                resume=args.resume, init=args.init, open_potion_runs=args.open_potion_runs,
+                log=lambda m: print(m, flush=True))
     print(json.dumps(rep, ensure_ascii=False, indent=1))

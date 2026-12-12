@@ -75,6 +75,8 @@ python scripts\train_headless.py --cli-dir C:\path\to\sts2-cli --agent linear_pg
 # 4. ニューラルネット（PPO）をエンジン 8 並列で学習（ルール AI のまね → PPO を 30 分）
 python scripts\train_ppo.py --cli-dir C:\path\to\sts2-cli --workers 8 --minutes 30   # models\ppo_headless.pt
 python scripts\train_ppo.py --cli-dir C:\path\to\sts2-cli --minutes 60 --resume     # 続きから学習
+# 別名のモデルから始めて新しい名前で保存。ルール AI から移った「カードを出し切ってからポーション」の癖もほぐす
+python scripts\train_ppo.py --cli-dir C:\path\to\sts2-cli --minutes 180 --init models\ppo_headless_v2.pt --open-potion-runs 300 --model models\ppo_v3.pt
 
 # 5. 学習したネットで実ゲームを自動プレイ（実ゲームでは学習しない）
 python scripts\play_live.py --agent ppo --runs 1
@@ -110,6 +112,7 @@ Windows では `python3` が Microsoft Store の案内になっていること�
 - 使い終わったカード削除サービスをショップに出さない（無限ループ防止）
 - 行動せずに今の状態を読み直す `get_state` コマンドを追加（拒否された操作の後の立て直し用）
 - 敵・バフ・レリック・ポーション・ショップのカードに ID を出力（言語に依存しない）、全カードの基本値を返す `list_cards` コマンドを追加（v2 の学習に必須）
+- 戦闘中に使われる Godot の代用メンバー（`GodotObject.Connect`、`Callable.From(Func)` など）を追加し、画面専用の死亡演出をスキップ。不足していると例外でターンの進行が止まり（約 2〜4% のラン）、転がる大岩・テストサブジェクト・クラッシャー／ロケットの戦闘が途中で打ち切られていた
 
 ## 現状と今後
 

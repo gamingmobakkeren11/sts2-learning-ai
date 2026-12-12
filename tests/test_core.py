@@ -275,3 +275,31 @@ def test_live_waits_for_potion_choice_and_repeats_ignored_click():
     pick = {"action": "select_card", "index": 2}
     raw = b.step(Action("select_card", {"index": 2}, pick, "C2"))
     assert raw["state_type"] == "monster" and posts[1:] == [pick, pick]
+
+
+def test_open_potions_raises_only_early_potions():
+    import torch
+    from sts2ai.agents.ppo import EntityNet
+    from sts2ai.ppo_train import early_potions, open_potions
+    torch.manual_seed(0)
+    card = {"index": 0, "id": "CARD.STRIKE_IRONCLAD", "name": "S", "type": "Attack", "cost": 1,
+            "can_play": True, "target_type": "AnyEnemy"}
+    base = {"decision": "combat_play", "energy": 1, "context": {"act": 1, "floor": 2},
+            "player": {"hp": 50, "max_hp": 80, "potions": [
+                {"index": 0, "id": "FLEX_POTION", "name": "p", "target_type": "Self"}]},
+            "enemies": [{"index": 0, "id": "NIBBIT", "name": "n", "hp": 9, "max_hp": 9}]}
+    hb = HeadlessBridge("x")
+    net = EntityNet(TABLE)
+    can, cannot = (net.encode(hb._parse({**base, "hand": h})) for h in ([card], []))
+    assert early_potions(can).sum() == 1 and early_potions(cannot).sum() == 0
+    with torch.no_grad():  # nearly uniform choices: potions get about a third
+        net.score[-1].weight *= 0.1
+
+    def prob(x):
+        with torch.no_grad():
+            p = torch.softmax(net(*net.collate([x]))[0][0], -1).numpy()
+        return float(p[x[3][:, 2] > 0].sum())
+    before = prob(cannot)
+    open_potions(net, [{"X": [can, cannot] * 32}], share=0.6, epochs=80, lr=1e-3,
+                 log=lambda m: None)
+    assert prob(can) > 0.5 and abs(prob(cannot) - before) < 0.1
