@@ -25,6 +25,7 @@ from .rewards import RewardTracker
 
 GAMMA = 0.99
 LAMBDA = 0.95
+ENGINE_RUNS = 100  # restart an engine after this many runs: it leaks memory (GBs per hour)
 FLOORS_PER_ACT = 17  # the headless floor counter restarts every act
 
 
@@ -87,7 +88,7 @@ def _worker(wid: int, cli_dir: str, character: str, weights_path: str,
     bridge = HeadlessBridge(cli_dir, character=character)
     rule = RuleAgent()
     net, _ = load_model(weights_path)
-    version = -1
+    version, played = -1, 0
     agent = PPOAgent(net=net, sample=True, seed=wid * 7919 + int(time.time()) % 10000)
     try:
         while True:
@@ -95,6 +96,9 @@ def _worker(wid: int, cli_dir: str, character: str, weights_path: str,
             if task is None:
                 break
             mode, ver, seed = task
+            played += 1
+            if played % ENGINE_RUNS == 0:
+                bridge.close()  # the next reset starts a fresh engine
             try:
                 if mode == "rule":
                     out = play_one(bridge, rule, seed, net)
