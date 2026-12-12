@@ -124,6 +124,16 @@ def _state_extra(obs: Observation, enemies: list[dict]) -> list[float]:
             + _onehot(room_type(obs), ROOM_TYPES))
 
 
+def floor_in_act(obs: Observation) -> float:
+    """Floor within the current act. The live mod counts floors across the whole run
+    (act 2 starts at 17), the headless engine restarts at 1 each act: use one scale."""
+    f = _num(obs.floor)
+    act = int(_num(obs.act, 1) or 1)
+    if "run" in (obs.raw or {}) and act > 1:  # live mod format
+        f = max(0.0, f - (act - 1) * 17)
+    return f
+
+
 def featurize(obs: Observation, a: Action) -> np.ndarray:
     raw = obs.raw
     hp_ratio = _num(obs.hp) / max(1.0, _num(obs.max_hp, 1))
@@ -138,7 +148,7 @@ def featurize(obs: Observation, a: Action) -> np.ndarray:
     energy = _num(player.get("energy", raw.get("energy")))
     incoming = _incoming_damage(enemies)
 
-    f: list[float] = [1.0, hp_ratio, _num(obs.floor) / 50.0, _num(obs.act) / 3.0,
+    f: list[float] = [1.0, hp_ratio, floor_in_act(obs) / 50.0, _num(obs.act) / 3.0,
                       _num(obs.gold) / 300.0]
     f += _onehot(obs.screen, SCREENS)
     f += _onehot(a.kind, KINDS)

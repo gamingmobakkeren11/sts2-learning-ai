@@ -67,6 +67,13 @@ class LiveBridge:
         while True:
             raw = self._request("GET")
             obs = self._parse(raw)
+            if obs.actions and self._noop_actions and self._noop_key == self._state_key(raw):
+                # Drop actions already tried on this exact state that changed nothing
+                # (e.g. claiming a potion with full potion slots).
+                kept = [a for a in obs.actions
+                        if json.dumps(a.payload, sort_keys=True) not in self._noop_actions]
+                obs.actions = kept or [a for a in obs.actions if a.kind in
+                                       ("proceed", "end_turn", "skip", "confirm")] or obs.actions
             if obs.actions or obs.done or time.monotonic() > deadline:
                 return obs
             time.sleep(self.poll_interval)
@@ -96,8 +103,20 @@ class LiveBridge:
                     self._cs_selected.clear()
                     self._cs_failed_confirms += 1
             return self.observe()
-        self._wait_for_change(before, action)
+        if not self._wait_for_change(before, action):
+            key = self._state_key(before)
+            if key != self._noop_key:
+                self._noop_key, self._noop_actions = key, set()
+            self._noop_actions.add(json.dumps(action.payload, sort_keys=True))
         return self.observe()
+
+    # Actions that changed nothing on the state identified by _noop_key.
+    _noop_key: str | None = None
+    _noop_actions: set = frozenset()
+
+    @staticmethod
+    def _state_key(raw: dict) -> str:
+        return json.dumps(raw, sort_keys=True, ensure_ascii=False)
 
     # --- card_select bookkeeping ------------------------------------------
     _cs_key: Any = None
@@ -146,7 +165,7 @@ class LiveBridge:
             return (st, (raw.get("run") or {}).get("floor"))
         return json.dumps(raw, sort_keys=True, ensure_ascii=False)
 
-    def _wait_for_change(self, before: dict, action: Action) -> None:
+    def _wait_for_change(self, before: dict, action: Action) -> bool:
         """Poll until the state visibly changes after an action, so the same action
         is not sent twice while the game is still animating (end turn, map travel)."""
         sig = self._signature(before, action.kind)
@@ -154,7 +173,8 @@ class LiveBridge:
         while time.monotonic() < deadline:
             time.sleep(self.poll_interval)
             if self._signature(self._request("GET"), action.kind) != sig:
-                return
+                return True
+        return False
 
     def close(self) -> None:
         pass

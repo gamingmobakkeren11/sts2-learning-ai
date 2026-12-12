@@ -144,3 +144,25 @@ def test_ppo_agent_and_update():
     opt = torch.optim.Adam(net.parameters(), lr=1e-3)
     st = ppo_update(net, opt, [traj], epochs=1)
     assert st["steps"] == 6
+
+
+def test_live_drops_action_that_changes_nothing():
+    state = {"state_type": "rewards", "run": {"act": 1, "floor": 13},
+             "player": {"hp": 38, "max_hp": 80, "gold": 2},
+             "rewards": {"items": [{"index": 0, "type": "gold"}, {"index": 1, "type": "potion"}],
+                         "can_proceed": True}}
+    b = LiveBridge(poll_interval=0.0, settle_timeout=0.05)
+    b._request = lambda method, body=None: ({"status": "ok"} if method == "POST" else state)
+    obs = b.observe()
+    potion = next(a for a in obs.actions if a.params.get("reward_type") == "potion")
+    obs = b.step(potion)  # potion slots full: the state does not change
+    assert potion.payload not in [a.payload for a in obs.actions]
+    assert len(obs.actions) == 2
+
+
+def test_floor_scale_matches_between_bridges():
+    from sts2ai.features import floor_in_act
+    live = Observation(screen=core.MAP, act=2, floor=24, hp=1, max_hp=1, gold=0, raw={"run": {}})
+    headless = Observation(screen=core.MAP, act=2, floor=7, hp=1, max_hp=1, gold=0,
+                           raw={"context": {}})
+    assert floor_in_act(live) == floor_in_act(headless) == 7
