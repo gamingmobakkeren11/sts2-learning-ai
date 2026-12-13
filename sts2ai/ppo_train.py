@@ -26,6 +26,8 @@ from .rewards import RewardTracker
 GAMMA = 0.99
 LAMBDA = 0.95
 ENGINE_RUNS = 25  # restart an engine after this many runs: it leaks about 6 MB per run
+BOSS_SAVES = 400  # states before a boss kept per act for boss practice
+BOSS_SHARE = {1: 0.1, 2: 0.4, 3: 0.5}  # how often each act's boss is practised
 FLOORS_PER_ACT = 17  # the headless floor counter restarts every act
 
 
@@ -35,19 +37,30 @@ def progress(r: dict) -> int:
 
 
 # ----------------------------------------------------------------------------- workers
-def play_one(bridge, agent, seed: str, net: Net | None = None, max_steps: int = 1500) -> dict:
+def play_one(bridge, agent, seed: str, net: Net | None = None, max_steps: int = 1500,
+             scheme: str = "standard", save_dir: str | None = None,
+             start: str | None = None) -> dict:
     """Play one run and return its trajectory (features, choices, rewards) and result.
 
-    ``net`` encodes the observations when the agent is not a network (imitation data)."""
+    ``net`` encodes the observations when the agent is not a network (imitation data).
+    ``save_dir`` gets a save file from just before every boss. With ``start`` (such a file)
+    only that boss fight is played: the episode ends when the act is over, and ``LV`` holds
+    the network's value of the state reached, since the run would go on from there."""
     X, A, LP, V, R = [], [], [], [], []
-    tracker = RewardTracker()
+    tracker = RewardTracker(scheme)
+    first_act, last_value = None, 0.0
     potions = early = 0  # potions used; of these, while a card could still be played
     obs = None
     err = ""
     try:
-        obs = bridge.reset(seed=seed)
+        obs = bridge.load(start) if start else bridge.reset(seed=seed)
         tracker.reset(obs)
+        first_act = obs.act
         while not obs.done and len(A) < max_steps:
+            if start and tracker.bosses and obs.act != first_act:
+                agent.choose(obs)
+                last_value = agent.last["v"]
+                break
             if not obs.actions:
                 err = f"no legal actions on {obs.screen}"
                 break
@@ -58,6 +71,8 @@ def play_one(bridge, agent, seed: str, net: Net | None = None, max_steps: int = 
             else:
                 X.append(net.encode(obs) if net else None); LP.append(0.0); V.append(0.0)
             A.append(i)
+            if save_dir and not start and obs.actions[i].params.get("node_type") == "Boss":
+                bridge.save(os.path.join(save_dir, f"act{obs.act}-{seed}.json"))
             if obs.actions[i].kind == "use_potion":
                 potions += 1
                 early += any(a.kind == "play_card" for a in obs.actions)
@@ -72,17 +87,18 @@ def play_one(bridge, agent, seed: str, net: Net | None = None, max_steps: int = 
     n = len(R)  # an engine error mid-step leaves the last choice without a reward
     X, A, LP, V = X[:n], A[:n], LP[:n], V[:n]
     done = bool(obs is not None and obs.done)
-    return {"X": X, "A": A, "LP": LP, "V": V, "R": R,
+    return {"X": X, "A": A, "LP": LP, "V": V, "R": R, "LV": last_value,
             "result": {"victory": bool(obs.victory) if done else False,
                        "act": getattr(obs, "act", None), "floor": getattr(obs, "floor", None),
                        "steps": len(A), "done": done, "return": float(sum(R)),
                        "fights": tracker.fights_won, "elites": tracker.elites,
                        "bosses": tracker.bosses, "error": err,
-                       "potions": potions, "potions_early": early}}
+                       "first_act": first_act, "potions": potions, "potions_early": early}}
 
 
 def _worker(wid: int, cli_dir: str, character: str, weights_path: str,
-            tasks: mp.Queue, results: mp.Queue) -> None:
+            tasks: mp.Queue, results: mp.Queue, scheme: str = "standard",
+            save_dir: str | None = None) -> None:
     torch.set_num_threads(1)
     from .bridges.headless import HeadlessBridge
     bridge = HeadlessBridge(cli_dir, character=character)
@@ -95,48 +111,53 @@ def _worker(wid: int, cli_dir: str, character: str, weights_path: str,
             task = tasks.get()
             if task is None:
                 break
-            mode, ver, seed = task
+            mode, ver, seed, start = task
             played += 1
             if played % ENGINE_RUNS == 0:
                 bridge.close()  # the next reset starts a fresh engine
             try:
                 if mode == "rule":
-                    out = play_one(bridge, rule, seed, net)
+                    out = play_one(bridge, rule, seed, net, scheme=scheme)
                 else:
                     if ver != version:
                         net.load_state_dict(retry_locked(lambda: torch.load(
                             weights_path, map_location="cpu", weights_only=True))["state_dict"])
                         version = ver
                     agent.sample = mode == "sample"
-                    out = play_one(bridge, agent, seed)
+                    out = play_one(bridge, agent, seed, scheme=scheme, start=start,
+                                   save_dir=save_dir if agent.sample else None)
             except Exception:
                 out = {"X": [], "A": [], "LP": [], "V": [], "R": [],
                        "result": {"victory": False, "act": None, "floor": None, "steps": 0,
                                   "done": False, "return": 0.0, "fights": 0, "elites": 0,
                                   "bosses": 0, "error": traceback.format_exc()[-300:]}}
-            out["mode"], out["ver"], out["wid"] = mode, ver, wid
+            out["mode"], out["ver"], out["wid"], out["start"] = mode, ver, wid, start
             results.put(out)
     finally:
         bridge.close()
 
 
 class Pool:
-    def __init__(self, n: int, cli_dir: str, character: str, weights_path: str):
+    def __init__(self, n: int, cli_dir: str, character: str, weights_path: str,
+                 scheme: str = "standard", save_dir: str | None = None):
         ctx = mp.get_context("spawn")
         self.tasks: mp.Queue = ctx.Queue()
         self.results: mp.Queue = ctx.Queue()
         self.procs = [ctx.Process(target=_worker, daemon=True,
                                   args=(i, cli_dir, character, weights_path, self.tasks,
-                                        self.results)) for i in range(n)]
+                                        self.results, scheme, save_dir)) for i in range(n)]
         for p in self.procs:
             p.start()
         self.counter = 0
         self.tag = int(time.time())
 
-    def run(self, mode: str, n: int, ver: int = 0, on_result=None) -> list[dict]:
-        for _ in range(n):
+    def run(self, mode: str, n: int, ver: int = 0, on_result=None,
+            starts: list[str] = ()) -> list[dict]:
+        """Play ``n`` whole runs and one boss fight per save file in ``starts``."""
+        for start in [None] * n + list(starts):
             self.counter += 1
-            self.tasks.put((mode, ver, f"{mode}_{self.tag}_{self.counter}"))
+            self.tasks.put((mode, ver, f"{mode}_{self.tag}_{self.counter}", start))
+        n += len(starts)
         outs = []
         while len(outs) < n:
             try:
@@ -157,24 +178,42 @@ class Pool:
                 p.terminate()
 
 
+def pick_boss_saves(save_dir: str, n: int, rng: np.random.Generator) -> list[str]:
+    """Choose ``n`` states to practise from (later acts more often); drop the oldest ones."""
+    files: dict[int, list[str]] = {}
+    for e in sorted(os.scandir(save_dir), key=lambda e: e.stat().st_mtime):
+        files.setdefault(int(e.name[3]), []).append(e.path)
+    for act, fs in files.items():
+        for f in fs[:-BOSS_SAVES]:
+            os.remove(f)
+        files[act] = fs[-BOSS_SAVES:]
+    acts = sorted(a for a in files if a in BOSS_SHARE)
+    if not acts:
+        return []
+    p = np.array([BOSS_SHARE[a] for a in acts])
+    return [str(rng.choice(files[acts[k]])) for k in rng.choice(len(acts), n, p=p / p.sum())]
+
+
 # ----------------------------------------------------------------------------- learning
-def gae(R: list[float], V: list[float], done: bool) -> tuple[np.ndarray, np.ndarray]:
+def gae(R: list[float], V: list[float], last_value: float = 0.0,
+        gamma: float = GAMMA) -> tuple[np.ndarray, np.ndarray]:
+    """``last_value``: value of the state after the last step (0 when the run is over)."""
     n = len(R)
     adv = np.zeros(n, dtype=np.float32)
     last = 0.0
     for t in reversed(range(n)):
-        nv = V[t + 1] if t + 1 < n else 0.0  # terminal (or truncated: treat as 0)
-        delta = R[t] + GAMMA * nv - V[t]
-        last = delta + GAMMA * LAMBDA * last
+        nv = V[t + 1] if t + 1 < n else last_value
+        delta = R[t] + gamma * nv - V[t]
+        last = delta + gamma * LAMBDA * last
         adv[t] = last
     return adv, adv + np.asarray(V, dtype=np.float32)
 
 
-def discounted(R: list[float]) -> np.ndarray:
+def discounted(R: list[float], gamma: float = GAMMA) -> np.ndarray:
     out = np.zeros(len(R), dtype=np.float32)
     g = 0.0
     for t in reversed(range(len(R))):
-        g = R[t] + GAMMA * g
+        g = R[t] + gamma * g
         out[t] = g
     return out
 
@@ -272,13 +311,49 @@ def open_potions(net: EntityNet, outs: list[dict], share: float = 0.1, epochs: i
     log(f"ポーションを先に使う確率: 調整後 {early_mass():.2%}")
 
 
+def refit_value(net: Net, outs: list[dict], gamma: float, epochs: int = 4, batch: int = 512,
+                lr: float = 1e-4, log=print) -> None:
+    """Teach the value head new rewards while holding the choices where they are.
+
+    After the rewards change, the old values are wrong, and PPO would first spend its updates
+    on noise that damages a good policy."""
+    X = [x for o in outs for x in o["X"]]
+    G = torch.tensor(np.concatenate([discounted(o["R"], gamma) for o in outs if o["R"]]))
+    net.eval()
+    P = []
+    with torch.no_grad():
+        for k in range(0, len(X), batch):
+            logits, _ = net(*net.collate(X[k:k + batch]))
+            p = torch.softmax(logits, -1)
+            P += [p[j, :len(X[k + j][3])].clone() for j in range(len(p))]
+    opt = torch.optim.Adam(net.parameters(), lr=lr)
+    net.train()
+    for ep in range(epochs):
+        perm, kls, vls = np.random.permutation(len(X)), 0.0, 0.0
+        for k in range(0, len(X), batch):
+            idx = perm[k:k + batch]
+            logits, val = net(*net.collate([X[i] for i in idx]))
+            T = torch.zeros_like(logits)
+            for j, i in enumerate(idx):
+                T[j, :len(P[i])] = P[i]
+            kl = (T * (torch.log(T.clamp(min=1e-12)) - torch.log_softmax(logits, -1))).sum(-1).mean()
+            vl = ((val - G[idx]) ** 2).mean()
+            opt.zero_grad(); (kl + 0.5 * vl).backward()
+            torch.nn.utils.clip_grad_norm_(net.parameters(), 0.5)
+            opt.step()
+            kls += kl.item() * len(idx); vls += vl.item() * len(idx)
+        log(f"  価値の学び直し {ep + 1}/{epochs}: 誤差 {vls / len(X):.3f}"
+            f"（ばらつき {float(G.var()):.3f}）、手の変化 (KL) {kls / len(X):.4f}")
+    net.eval()
+
+
 def ppo_update(net: Net, opt, outs: list[dict], epochs: int = 3, batch: int = 512,
-               clip: float = 0.2, ent_coef: float = 0.01, vf_coef: float = 0.5) -> dict:
+               gamma: float = GAMMA, clip: float = 0.2, ent_coef: float = 0.01, vf_coef: float = 0.5) -> dict:
     X, A, LP, ADV, RET = [], [], [], [], []
     for o in outs:
         if not o["A"]:
             continue
-        adv, ret = gae(o["R"], o["V"], o["result"]["done"])
+        adv, ret = gae(o["R"], o["V"], o.get("LV", 0.0), gamma)
         X += o["X"]; A += o["A"]; LP += o["LP"]; ADV += list(adv); RET += list(ret)
     n = len(A)
     if n == 0:
@@ -338,6 +413,8 @@ def train(cli_dir: str, model_path: str, workers: int = 8, minutes: float = 30.0
           bc_runs: int = 400, runs_per_iter: int = 64, eval_runs: int = 200,
           character: str = "Ironclad", log_dir: str = "logs/ppo_headless",
           resume: bool = False, init: str | None = None, open_potion_runs: int = 0,
+          rewards: str = "standard", gamma: float = GAMMA, boss_runs: int = 0,
+          refit_runs: int = 0,
           log=print) -> dict:
     torch.set_num_threads(max(1, min(8, os.cpu_count() or 1)))
     os.makedirs(log_dir, exist_ok=True)
@@ -354,7 +431,10 @@ def train(cli_dir: str, model_path: str, workers: int = 8, minutes: float = 30.0
         def f(o):
             r = o["result"]
             counts["n"] += 1 if phase == "ppo" else 0
-            cw.writerow([counts["n"], phase, r["act"], r["floor"], progress(r), int(r["victory"]),
+            boss = o.get("start") is not None
+            won = r["bosses"] > 0 if boss else r["victory"]
+            act = r.get("first_act") if boss else r["act"]
+            cw.writerow([counts["n"], "boss" if boss else phase, act, r["floor"], progress(r), int(won),
                          r["steps"],
                          round(r["return"], 3), r["fights"], r["elites"], r["bosses"],
                          r["error"][:120], r.get("potions", 0), r.get("potions_early", 0)])
@@ -381,7 +461,11 @@ def train(cli_dir: str, model_path: str, workers: int = 8, minutes: float = 30.0
     else:
         net = EntityNet(card_table(cli_dir, character))
     save_model(net, weights_path)
-    pool = Pool(workers, cli_dir, character, weights_path)
+    save_dir = os.path.abspath(os.path.join(log_dir, "boss_saves")) if boss_runs else None
+    if save_dir:
+        os.makedirs(save_dir, exist_ok=True)
+    rng = np.random.default_rng()
+    pool = Pool(workers, cli_dir, character, weights_path, rewards, save_dir)
     try:
         # 1. rule AI runs: speed measurement + behaviour-cloning data
         if not resume and bc_runs > 0:
@@ -404,6 +488,11 @@ def train(cli_dir: str, model_path: str, workers: int = 8, minutes: float = 30.0
             open_potions(net, outs, log=log)
             save_model(net, model_path, {"phase": "open_potions"})
 
+        if refit_runs > 0:
+            outs = pool.run("sample", refit_runs, ver=1, on_result=record("refit"))
+            refit_value(net, outs, gamma, log=log)
+            save_model(net, model_path, {"phase": "refit"})
+
         # 2. PPO until the time budget is used
         opt = torch.optim.Adam(net.parameters(), lr=3e-4)
         t0 = time.time()
@@ -411,9 +500,12 @@ def train(cli_dir: str, model_path: str, workers: int = 8, minutes: float = 30.0
         while time.time() - t0 < minutes * 60:
             ver += 1
             save_model(net, weights_path)
-            outs = pool.run("sample", runs_per_iter, ver=ver, on_result=record("ppo"))
-            all_ppo += [o["result"] for o in outs]
-            st = ppo_update(net, opt, outs)
+            outs = pool.run("sample", runs_per_iter, ver=ver, on_result=record("ppo"),
+                            starts=pick_boss_saves(save_dir, boss_runs, rng) if save_dir else [])
+            all_ppo += [o["result"] for o in outs if o["start"] is None]
+            fights = {a: [o["result"]["bosses"] > 0 for o in outs
+                          if o["start"] and o["result"].get("first_act") == a] for a in BOSS_SHARE}
+            st = ppo_update(net, opt, outs, gamma=gamma)
             save_model(net, model_path, {"phase": "ppo", "ppo_runs": len(all_ppo), "version": ver})
             fcsv.flush()
             while len(all_ppo) >= (len(blocks) + 1) * 1000:
@@ -430,7 +522,8 @@ def train(cli_dir: str, model_path: str, workers: int = 8, minutes: float = 30.0
             log(f"  iter {ver - 1}: {len(all_ppo)} ラン, 直近平均 "
                 f"{np.mean([progress(r) for r in last]):.1f} 階, "
                 f"ent {st.get('ent', 0):.2f} kl {st.get('kl', 0):.3f} vl {st.get('vl', 0):.2f} "
-                f"先にポーション {early:.0%}")
+                f"先にポーション {early:.0%}"
+                + "".join(f" {a}幕ボス練習 {np.mean(w):.0%}" for a, w in fights.items() if w))
         report["ppo_runs"] = len(all_ppo)
         report["ppo_minutes"] = (time.time() - t0) / 60
         report["blocks"] = blocks

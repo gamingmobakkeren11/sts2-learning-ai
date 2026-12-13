@@ -327,3 +327,39 @@ def test_retry_locked_waits_for_the_file():
             raise PermissionError
         return "ok"
     assert retry_locked(f) == "ok" and len(calls) == 3
+
+
+def test_boss_rewards_make_costly_elites_a_loss():
+    from sts2ai.rewards import RewardTracker
+
+    def elite(scheme, hp_after):
+        def obs(screen, hp):
+            raw = {"context": {"room_type": "Elite"}}
+            return Observation(screen=screen, raw=raw, actions=[], act=1, floor=5, hp=hp, max_hp=80, gold=0)
+        t = RewardTracker(scheme)
+        t.reset(obs(core.COMBAT, 80))
+        return t.step(obs(core.CARD_REWARD, hp_after))
+    assert elite("standard", 40) > 0 > elite("boss", 40)  # half the HP lost
+    assert elite("boss", 70) > 0
+
+
+def test_gae_uses_the_value_after_a_cut_off_episode():
+    from sts2ai.ppo_train import gae
+    _, ended = gae([1.0], [0.0])
+    _, cut = gae([1.0], [0.0], last_value=2.0, gamma=0.5)
+    assert ended[0] == 1.0 and cut[0] == 2.0
+
+
+def test_pick_boss_saves_prefers_later_acts_and_drops_old_files(tmp_path, monkeypatch):
+    import numpy as np
+    from sts2ai import ppo_train as pt
+    monkeypatch.setattr(pt, "BOSS_SAVES", 5)
+    for act in (1, 3):
+        for k in range(8):
+            (tmp_path / f"act{act}-{k}.json").write_text("{}")
+    picks = pt.pick_boss_saves(str(tmp_path), 200, np.random.default_rng(0))
+    n3 = sum("act3-" in p for p in picks)
+    assert len(picks) == 200 and n3 > 140
+    assert len(list(tmp_path.iterdir())) == 10
+    (tmp_path / "empty").mkdir()
+    assert pt.pick_boss_saves(str(tmp_path / "empty"), 4, np.random.default_rng(0)) == []

@@ -55,6 +55,10 @@ def _find_dotnet() -> str:
     return "dotnet"
 
 
+# Screens on which a run can be dropped without restarting the engine.
+_SAFE_TO_LEAVE = {"game_over", "map_select"}
+
+
 class HeadlessBridge:
     name = "headless"
 
@@ -150,8 +154,27 @@ class HeadlessBridge:
 
     # --- Bridge API -----------------------------------------------------
     def reset(self, seed: str | None = None) -> Observation:
-        cmd = {"cmd": "start_run", "character": self.character,
-               "seed": seed or self.seed or os.urandom(4).hex()}
+        return self._begin({"cmd": "start_run", "character": self.character,
+                            "seed": seed or self.seed or os.urandom(4).hex()})
+
+    def save(self, path: str) -> None:
+        """Write the current run to ``path``. Only use it on the map screen."""
+        resp = self._send({"cmd": "write_continue_save", "path": os.path.abspath(path)})
+        if not resp.get("success"):
+            raise RuntimeError(f"engine could not save: {resp}"[:300])
+
+    def load(self, path: str) -> Observation:
+        """Continue a run from a file written by ``save`` (needs the sts2-cli patch)."""
+        obs = self._begin({"cmd": "load_save", "path": os.path.abspath(path)})
+        if self._state.get("type") == "error":
+            raise RuntimeError(f"engine could not load: {self._state}"[:300])
+        return obs
+
+    def _begin(self, cmd: dict) -> Observation:
+        # A fight left in the middle keeps engine tasks waiting, and later fights in the same
+        # process would then end at once. Use a fresh engine after an abandoned fight.
+        if self._state and self._state.get("decision") not in _SAFE_TO_LEAVE:
+            self.close()
         for attempt in range(2):
             if self.proc is None or self.proc.poll() is not None:
                 self._start()
