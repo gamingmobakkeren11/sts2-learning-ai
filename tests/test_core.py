@@ -363,3 +363,16 @@ def test_pick_boss_saves_prefers_later_acts_and_drops_old_files(tmp_path, monkey
     assert len(list(tmp_path.iterdir())) == 10
     (tmp_path / "empty").mkdir()
     assert pt.pick_boss_saves(str(tmp_path / "empty"), 4, np.random.default_rng(0)) == []
+
+
+def test_live_victory_is_the_architect_ending():
+    def raw(st, hp, **kw):
+        return {"state_type": st, "run": {"act": 3, "floor": 48},
+                "player": {"hp": hp, "max_hp": 77}, **kw}
+    over = {"game_over": {"message": "Run ended.", "options": ["main_menu"]}}
+    b = LiveBridge()
+    b._parse(raw("event", 12, event={"event_id": "THE_ARCHITECT", "options": []}))
+    assert b._parse(raw("game_over", 0, **over)).victory  # the ending takes all HP
+    b._parse(raw("map", 80))  # the next run
+    b._parse(raw("boss", 5, battle={"enemies": []}))
+    assert not b._parse(raw("game_over", 0, **over)).victory

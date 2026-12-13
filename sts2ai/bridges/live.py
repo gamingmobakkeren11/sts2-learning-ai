@@ -208,6 +208,7 @@ class LiveBridge:
 
     # --- card_select bookkeeping ------------------------------------------
     _cs_key: Any = None
+    _won = False  # the ending of a won run was seen
     _cs_selected: set
     _cs_failed_confirms: int = 0
 
@@ -279,9 +280,12 @@ class LiveBridge:
         obs.actions = self._legal_actions(st, raw)
         obs.raw = {**raw, "_ai": self._memory.update(st, raw)}
         if screen == GAME_OVER:
-            # The mod does not report win/loss explicitly; HP > 0 at game over
-            # is used as the victory signal (guess, to be verified in the game).
-            obs.victory = (player.get("hp") or 0) > 0
+            # The mod does not report win/loss. A won run goes through the Architect's ending,
+            # which sets HP to 0, so HP says nothing; having reached that ending does.
+            obs.victory = self._won
+        elif screen != MENU:
+            self._won = (raw.get("event") or {}).get("event_id") == "THE_ARCHITECT" or (
+                self._won and st == "event")
         return obs
 
     def _legal_actions(self, st: str, raw: dict) -> list[Action]:
