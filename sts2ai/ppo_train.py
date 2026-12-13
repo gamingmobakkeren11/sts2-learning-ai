@@ -414,7 +414,7 @@ def train(cli_dir: str, model_path: str, workers: int = 8, minutes: float = 30.0
           character: str = "Ironclad", log_dir: str = "logs/ppo_headless",
           resume: bool = False, init: str | None = None, open_potion_runs: int = 0,
           rewards: str = "standard", gamma: float = GAMMA, boss_runs: int = 0,
-          refit_runs: int = 0,
+          refit_runs: int = 0, facing: bool = False,
           log=print) -> dict:
     torch.set_num_threads(max(1, min(8, os.cpu_count() or 1)))
     os.makedirs(log_dir, exist_ok=True)
@@ -460,6 +460,8 @@ def train(cli_dir: str, model_path: str, workers: int = 8, minutes: float = 30.0
         log(f"{start} から再開します")
     else:
         net = EntityNet(card_table(cli_dir, character))
+    if facing:
+        net.enable_facing()
     save_model(net, weights_path)
     save_dir = os.path.abspath(os.path.join(log_dir, "boss_saves")) if boss_runs else None
     if save_dir:

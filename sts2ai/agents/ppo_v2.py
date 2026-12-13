@@ -52,8 +52,23 @@ class EntityNet(nn.Module):
         self.score = nn.Sequential(nn.Linear(2 * hidden, hidden), nn.ReLU(), nn.Linear(hidden, 1))
         self.value = nn.Sequential(nn.Linear(hidden, hidden), nn.ReLU(), nn.Linear(hidden, 1))
 
+    def enable_facing(self) -> None:
+        """Let the network tell an enemy behind the player (Crusher/Rocket) from one in front.
+
+        The new power ids start as copies of the plain ones (scaled, since they are encoded
+        with a larger amount), so a trained network first plays exactly as before."""
+        if self.encoder.facing:
+            return
+        self.encoder.facing = True
+        with torch.no_grad():
+            for side in ("LEFT", "RIGHT"):
+                pid = f"BACK_ATTACK_{side}"
+                self.ident.weight[fv._h(pid + fv.BEHIND, fv.ID_VOCAB)] = \
+                    self.ident.weight[fv._h(pid, fv.ID_VOCAB)] / 5.0
+
     def config(self) -> dict:
         return {"emb": self.emb, "hidden": self.hidden, "card_table": self.card_table,
+                "facing": self.encoder.facing,
                 "layout": [fv.S_INT, fv.S_FLOAT, fv.A_INT, fv.A_FLOAT]}
 
     # --- data -----------------------------------------------------------

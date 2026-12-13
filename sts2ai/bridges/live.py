@@ -17,6 +17,7 @@ from ..core import (
     BUNDLE_SELECT, CARD_REWARD, CARD_SELECT, COMBAT, EVENT, GAME_OVER, HAND_SELECT,
     MAP, MENU, OTHER, RELIC_SELECT, REST, REWARDS, SHOP, TREASURE, Action, Observation,
 )
+from ..features_v2 import turned_to
 
 _SCREEN = {
     "monster": COMBAT, "elite": COMBAT, "boss": COMBAT,
@@ -46,6 +47,7 @@ class RunMemory:
         self.boss: str | None = None
         self.room = ""
         self._fight: tuple | None = None
+        self.facing = "Right"  # against Crusher and Rocket (the mod does not report it)
         self._run: tuple = (0, 0)
 
     @staticmethod
@@ -82,7 +84,14 @@ class RunMemory:
             self._fight = fight
             self.deck = [self._name(c) for c in hand + (player.get("draw_pile") or [])
                          + (player.get("discard_pile") or []) + (player.get("exhaust_pile") or [])]
-        return {"deck": [{"id": self.ids.get(n, ""), "upgraded": up} for n, up in self.deck],
+        if st in ("monster", "elite", "boss"):
+            sides = {turned_to(e.get("status"))
+                     for e in (raw.get("battle") or {}).get("enemies") or []} - {None}
+            if not sides:
+                self.facing = "Right"
+            elif len(sides) == 1:  # the other one died: the player turns to the survivor
+                self.facing = sides.pop()
+        return {"facing": self.facing, "deck": [{"id": self.ids.get(n, ""), "upgraded": up} for n, up in self.deck],
                 "boss": self.boss, "room": self.room}
 
 
@@ -148,6 +157,10 @@ class LiveBridge:
             time.sleep(self.poll_interval * 2)
             return self.observe()
         self._errors_in_a_row = 0
+        if "target_index" in action.params:  # the player turns to the enemy that was targeted
+            hit = next((e for e in (before.get("battle") or {}).get("enemies") or []
+                        if e.get("entity_id") == action.payload.get("target")), {})
+            self._memory.facing = turned_to(hit.get("status")) or self._memory.facing
         if (action.kind == "select_card" and before.get("state_type") == "card_select"
                 and (before.get("card_select") or {}).get("screen_type") == "choose"):
             self._pick_one(before, action)

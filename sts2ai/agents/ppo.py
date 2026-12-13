@@ -89,6 +89,7 @@ def load_model(path: str) -> tuple[Net, dict]:
         net: Net = EntityNet(ck["card_table"], ck["emb"], ck["hidden"])
         if ck["layout"] != net.config()["layout"]:
             raise ValueError("model was trained with a different feature layout")
+        net.encoder.facing = ck.get("facing", False)
     else:
         if ck["dim"] != feature_dim():
             raise ValueError(f"model feature size {ck['dim']} != current {feature_dim()}")

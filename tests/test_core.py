@@ -376,3 +376,48 @@ def test_live_victory_is_the_architect_ending():
     b._parse(raw("map", 80))  # the next run
     b._parse(raw("boss", 5, battle={"enemies": []}))
     assert not b._parse(raw("game_over", 0, **over)).victory
+
+
+def _crab_fight(facing=None):
+    def arm(eid, side, dmg):
+        return {"id": eid, "entity_id": f"{eid}_0", "name": eid, "hp": 100, "max_hp": 200, "block": 0,
+                "intents": [{"type": "Attack", "damage": dmg, "label": str(dmg)}],
+                "status": [{"id": f"BACK_ATTACK_{side}_POWER", "amount": 1}]}
+    me = {"id": "SURROUNDED_POWER", "amount": 1} | ({"facing": facing} if facing else {})
+    return {"state_type": "boss", "run": {"act": 2, "floor": 33},
+            "player": {"hp": 60, "max_hp": 80, "energy": 3, "hand": [], "status": [me]},
+            "battle": {"turn": "player", "is_play_phase": True, "round": 1, "enemies": [
+                arm("CRUSHER", "LEFT", 18), arm("ROCKET", "RIGHT", 3)]}}
+
+
+def test_facing_feature_keeps_the_old_choices_until_trained():
+    import torch
+    from sts2ai.agents.ppo import EntityNet
+    net = EntityNet().eval()
+
+    def out(facing):
+        o = LiveBridge()._parse(_crab_fight(facing))
+        x = net.encode(o)
+        with torch.no_grad():
+            return x, net(*net.collate([x]))
+    x0, (z0, v0) = out("Right")
+    net.enable_facing()
+    x1, (z1, v1) = out("Right")
+    x2, _ = out("Left")
+    assert net.config()["facing"]
+    assert torch.allclose(z0, z1, atol=1e-5) and torch.allclose(v0, v1, atol=1e-5)
+    assert (x0[0] != x1[0]).any() and (x1[0] != x2[0]).any()  # the arm behind is marked
+
+
+def test_live_facing_follows_the_last_target(monkeypatch):
+    b = LiveBridge(poll_interval=0)
+    state = _crab_fight()
+    monkeypatch.setattr(b, "_request", lambda m, body=None: state if m == "GET" else {"status": "ok"})
+    monkeypatch.setattr(b, "_wait_for_change", lambda *a: True)
+    monkeypatch.setattr(b, "observe", lambda: b._parse(state))
+    assert b.observe().raw["_ai"]["facing"] == "Right"
+    hit = Action(kind="play_card", params={"card_index": 0, "target_index": 0},
+                 payload={"action": "play_card", "card_index": 0, "target": "CRUSHER_0"})
+    assert b.step(hit).raw["_ai"]["facing"] == "Left"
+    state["battle"]["enemies"].pop(0)  # Crusher dies: turn to Rocket
+    assert b.observe().raw["_ai"]["facing"] == "Right"

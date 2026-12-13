@@ -95,6 +95,26 @@ def _power_list(ps) -> list[tuple[str, float]]:
     return out
 
 
+BEHIND = "_BEHIND"  # added to the id of the back-attack power of an enemy behind the player
+
+
+def turned_to(powers) -> str | None:
+    """The side ("Left"/"Right") the player looks at after targeting an enemy with these powers.
+
+    Crusher and Rocket stand on both sides of the player, who turns to whoever was targeted
+    last. The one behind the player does 50% more damage."""
+    ids = {pid for pid, _ in _power_list(powers)}
+    return next((s for s in ("Left", "Right") if f"BACK_ATTACK_{s.upper()}" in ids), None)
+
+
+def _facing(raw: dict) -> str | None:
+    """Which way the player looks, or None outside such a fight."""
+    for p in raw.get("player_powers") or (raw.get("player") or {}).get("status") or []:
+        if norm_id(p.get("id")).startswith("SURROUNDED"):
+            return p.get("facing") or (raw.get("_ai") or {}).get("facing")
+    return None
+
+
 def _intent(it: dict) -> tuple[str, float, float]:
     """(type, damage per hit, hits) from either bridge."""
     t = str(it.get("type", "")).lower()
@@ -113,6 +133,7 @@ def _amount(x: float) -> float:
 class Encoder:
     def __init__(self, card_table: dict | None = None):
         self.table = card_table or {}
+        self.facing = False  # mark the enemy behind the player (models trained with it)
         self._cache: dict[tuple, np.ndarray] = {}
 
     # --- cards -----------------------------------------------------------
@@ -180,6 +201,7 @@ class Encoder:
         I = np.zeros(S_INT, dtype=np.int64)
         F = np.zeros(S_FLOAT, dtype=np.float32)
         enemies = _enemies(raw)[:N_ENEMIES] if in_combat else []
+        facing = _facing(raw) if self.facing and in_combat else None
         hand = _hand(raw) if in_combat else []
         deck = self.deck(obs)
 
@@ -222,7 +244,10 @@ class Encoder:
             row[:7] = [1.0, hp / 100.0, hp / max(1.0, _num(e.get("max_hp"), 1)),
                        _num(e.get("block")) / 20.0, dmg / 30.0, hits / 5.0,
                        dmg / max(1.0, _num(obs.hp, 1))]
+            side = turned_to(e.get("powers") or e.get("status")) if facing else None
             for j, (pid, amount) in enumerate(_power_list(e.get("powers") or e.get("status"))):
+                if side and side != facing and pid == f"BACK_ATTACK_{side.upper()}":
+                    pid, amount = pid + BEHIND, 5.0  # an amount of 5 is encoded as 1
                 if j < N_EPOW:
                     I[p + N_ENEMIES + k * N_EPOW + j] = _h(pid, ID_VOCAB)
                     F[pf + k * N_EPOW + j] = _amount(amount)

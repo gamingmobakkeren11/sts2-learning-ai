@@ -153,7 +153,7 @@ index 68d74ca..30ced91 100644
                  return sim.GetFullMap();
  
 diff --git a/src/Sts2Headless/RunSimulator.cs b/src/Sts2Headless/RunSimulator.cs
-index 1b2c41e..bfb1afc 100644
+index 1b2c41e..83d50ae 100644
 --- a/src/Sts2Headless/RunSimulator.cs
 +++ b/src/Sts2Headless/RunSimulator.cs
 @@ -227,16 +227,38 @@ public class RunSimulator
@@ -381,7 +381,7 @@ index 1b2c41e..bfb1afc 100644
                      ["name"] = _loc.Monster(e.Monster?.Id.Entry ?? "UNKNOWN"),
                      ["hp"] = e.CurrentHp,
                      ["max_hp"] = e.MaxHp,
-@@ -2181,6 +2223,7 @@ public class RunSimulator
+@@ -2181,9 +2223,12 @@ public class RunSimulator
          // Player powers/buffs
          var playerPowers = player.Creature?.Powers?.Select(pw => new Dictionary<string, object?>
          {
@@ -389,7 +389,12 @@ index 1b2c41e..bfb1afc 100644
              ["name"] = _loc.Power(pw.Id.Entry),
              ["description"] = _loc.Bilingual("powers", pw.Id.Entry + ".description"),
              ["amount"] = pw.Amount,
-@@ -2372,7 +2415,7 @@ public class RunSimulator
++            // Crusher/Rocket: attacks from behind do 50% more, so which way we look matters.
++            ["facing"] = (pw as MegaCrit.Sts2.Core.Models.Powers.SurroundedPower)?.Facing.ToString(),
+         }).ToList();
+ 
+         var result = new Dictionary<string, object?>
+@@ -2372,7 +2417,7 @@ public class RunSimulator
      {
          try
          {
@@ -398,7 +403,7 @@ index 1b2c41e..bfb1afc 100644
              _syncCtx.Pump();
          }
          catch { }
-@@ -2395,7 +2438,7 @@ public class RunSimulator
+@@ -2395,7 +2440,7 @@ public class RunSimulator
              Log($"Event {localEvent?.GetType().Name ?? "null"} finished, proceeding");
              try
              {
@@ -407,7 +412,7 @@ index 1b2c41e..bfb1afc 100644
                  _syncCtx.Pump();
              }
              catch { }
-@@ -2585,9 +2628,14 @@ public class RunSimulator
+@@ -2585,9 +2630,14 @@ public class RunSimulator
          };
      }
  
@@ -423,7 +428,7 @@ index 1b2c41e..bfb1afc 100644
          if (inv == null) { ForceToMap(); return MapSelectState(); }
  
          var cards = inv.CharacterCardEntries.Concat(inv.ColorlessCardEntries)
-@@ -2620,6 +2668,7 @@ public class RunSimulator
+@@ -2620,6 +2670,7 @@ public class RunSimulator
                  return new Dictionary<string, object?>
                  {
                      ["index"] = i,
@@ -431,7 +436,7 @@ index 1b2c41e..bfb1afc 100644
                      ["name"] = _loc.Card(entry),
                      ["type"] = card?.Type.ToString() ?? "?",
                      ["rarity"] = card?.Rarity.ToString() ?? "?",
-@@ -2637,6 +2686,7 @@ public class RunSimulator
+@@ -2637,6 +2688,7 @@ public class RunSimulator
          var relics = inv.RelicEntries.Select((e, i) => new Dictionary<string, object?>
          {
              ["index"] = i,
@@ -439,7 +444,7 @@ index 1b2c41e..bfb1afc 100644
              ["name"] = _loc.Relic(e.Model?.Id.Entry ?? "?"),
              ["description"] = _loc.Bilingual("relics", (e.Model?.Id.Entry ?? "?") + ".description"),
              ["cost"] = e.Cost,
-@@ -2646,13 +2696,14 @@ public class RunSimulator
+@@ -2646,13 +2698,14 @@ public class RunSimulator
          var potions = inv.PotionEntries.Select((e, i) => new Dictionary<string, object?>
          {
              ["index"] = i,
@@ -455,7 +460,7 @@ index 1b2c41e..bfb1afc 100644
  
          return new Dictionary<string, object?>
          {
-@@ -2662,7 +2713,8 @@ public class RunSimulator
+@@ -2662,7 +2715,8 @@ public class RunSimulator
              ["cards"] = cards,
              ["relics"] = relics,
              ["potions"] = potions,
@@ -465,7 +470,7 @@ index 1b2c41e..bfb1afc 100644
              ["player"] = PlayerSummary(player),
          };
      }
-@@ -2691,7 +2743,7 @@ public class RunSimulator
+@@ -2691,7 +2745,7 @@ public class RunSimulator
                  // results, then grant them ourselves after the pick resolves (granting inside the
                  // event — mid action-execution — risks re-entrancy).
                  List<MegaCrit.Sts2.Core.Entities.TreasureRelicPicking.RelicPickingResult>? awarded = null;
@@ -474,7 +479,7 @@ index 1b2c41e..bfb1afc 100644
                  relicSync.RelicsAwarded += capture;
                  try
                  {
-@@ -2869,9 +2921,53 @@ public class RunSimulator
+@@ -2869,9 +2923,53 @@ public class RunSimulator
      }
  
      /// <summary>Compute what a card would look like after upgrading (stats + cost + description).</summary>
@@ -529,7 +534,7 @@ index 1b2c41e..bfb1afc 100644
          try
          {
              var clone = ModelDb.GetById<CardModel>(card.Id).ToMutable();
-@@ -2921,6 +3017,7 @@ public class RunSimulator
+@@ -2921,6 +3019,7 @@ public class RunSimulator
                  try { foreach (var dv in r.DynamicVars.Values) vars[dv.Name] = (int)dv.BaseValue; } catch { }
                  return new Dictionary<string, object?>
                  {
@@ -537,7 +542,7 @@ index 1b2c41e..bfb1afc 100644
                      ["name"] = _loc.Relic(r.Id.Entry),
                      ["description"] = _loc.Bilingual("relics", r.Id.Entry + ".description"),
                      ["vars"] = vars.Count > 0 ? vars : null,
-@@ -2934,6 +3031,7 @@ public class RunSimulator
+@@ -2934,6 +3033,7 @@ public class RunSimulator
                  return new Dictionary<string, object?>
                  {
                      ["index"] = i,
@@ -545,7 +550,7 @@ index 1b2c41e..bfb1afc 100644
                      ["name"] = _loc.Potion(p.Id.Entry),
                      ["description"] = _loc.Bilingual("potions", p.Id.Entry + ".description"),
                      ["vars"] = pvars.Count > 0 ? pvars : null,
-@@ -3316,6 +3414,12 @@ public class RunSimulator
+@@ -3316,6 +3416,12 @@ public class RunSimulator
              ResolvePending(selected);
          }
  
@@ -558,7 +563,7 @@ index 1b2c41e..bfb1afc 100644
          public void CancelPending()
          {
              ResolvePending(Array.Empty<CardModel>());
-@@ -3613,6 +3717,14 @@ public class RunSimulator
+@@ -3613,6 +3719,14 @@ public class RunSimulator
              }
              catch (Exception ex) { Console.Error.WriteLine($"[WARN] Neutralize patch: {ex.Message}"); }
  
@@ -573,7 +578,7 @@ index 1b2c41e..bfb1afc 100644
              // Patch HasEntry to always return true
              PatchMethod(harmony, typeof(LocTable), "HasEntry", nameof(LocPatches.HasEntryPrefix));
  
-@@ -3680,6 +3792,14 @@ public class RunSimulator
+@@ -3680,6 +3794,14 @@ public class RunSimulator
  
  
          /// <summary>Harmony prefix: replace Neutralize.OnPlay with safe damage+weak.</summary>
