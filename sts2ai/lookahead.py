@@ -8,7 +8,7 @@ choices). This module keeps such a twin of the current fight:
   applied to the twin as well;
 * before every choice both are compared. If they differ for good, the twin is dropped and the
   network plays the rest of the fight from what the game shows, as without look-ahead;
-* in boss fights of acts 2 and 3 the choices come from ``Search``, whose playouts run in
+* in boss fights of acts 2 and 3 (or every fight) the choices come from ``Search``, whose playouts run in
   worker processes. It never uses the cards the twin is going to draw.
 
 The game's own files are only read.
@@ -159,12 +159,12 @@ class Pool:
 class LookaheadAgent:
     """Plays like ``agent`` (a ``PPOAgent``), with the twin and the look-ahead in fights."""
 
-    def __init__(self, agent: PPOAgent, live, twin, pool=None, acts=(2, 3),
+    def __init__(self, agent: PPOAgent, live, twin, pool=None, acts=(2, 3), every_fight=False,
                  find_save=find_run_save, copy_dir: str = "logs/lookahead", log=print,
                  patience: float = 8.0):
         self.agent, self.live, self.twin, self.pool = agent, live, twin, pool
         self.name = agent.name + "+lookahead"
-        self.acts, self.find_save, self.log = acts, find_save, log
+        self.acts, self.every_fight, self.find_save, self.log = acts, every_fight, find_save, log
         self.copy_dir, self.patience = copy_dir, patience
         os.makedirs(copy_dir, exist_ok=True)
         self.records = open(os.path.join(copy_dir, "fights.jsonl"), "a", encoding="utf-8")
@@ -291,8 +291,8 @@ class LookaheadAgent:
         if self.plan:
             return self.plan.pop(0)
         room = str(((twin.raw or {}).get("context") or {}).get("room_type") or "").lower()
-        if self.pool is None or room != "boss" or twin.act not in self.acts \
-                or len(twin.actions) == 1:
+        wanted = self.every_fight or room == "boss" and twin.act in self.acts
+        if self.pool is None or not wanted or len(twin.actions) == 1:
             return self.agent.choose(twin)
         t = time.monotonic()
         self.pool.start_clock()

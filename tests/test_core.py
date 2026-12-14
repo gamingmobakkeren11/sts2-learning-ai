@@ -465,7 +465,7 @@ def test_boss_damage_is_rewarded_even_in_a_loss():
 def test_boss_search_ignores_what_it_cannot_know():
     """Two ways to play a one-turn fight: "lucky" wins only in the real future, "solid" in all."""
     from sts2ai.agents.ppo import EntityNet
-    from sts2ai.search import play_boss
+    from sts2ai.search import play_fight
 
     class Fight:
         def load(self, save, resume_room=False):
@@ -494,7 +494,7 @@ def test_boss_search_ignores_what_it_cannot_know():
 
         def close(self):
             pass
-    r = play_boss(Fight(), EntityNet(), "x")
+    r = play_fight(Fight(), EntityNet(), "x")
     assert not r["failures"]
     assert r["won"] and r["choices"][0] == 1
 

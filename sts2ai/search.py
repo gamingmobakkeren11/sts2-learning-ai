@@ -1,4 +1,4 @@
-"""Look ahead in a boss fight: try out ways to go on and take the one that wins most often.
+"""Look ahead in a fight: try out ways to go on and take the one that wins most often.
 
 Whenever the network is about to act in combat, it first proposes several ways to continue (its
 own best guess plus samples). A *plan* is a list of choices up to the point where something
@@ -21,6 +21,7 @@ from .features_v2 import norm_id
 from .rewards import BOSS_DAMAGE, RewardTracker
 
 MAX_STEPS = 600
+POTION = 0.04  # as much as 13% of the HP bar
 
 
 def hand_of(obs: core.Observation) -> list[tuple[str, bool]]:
@@ -75,7 +76,8 @@ class Playouts:
             agent.rng = np.random.default_rng(propose)
         start, made, planning = len(prefix), [], propose is not None
         steps = 0
-        while not o.done and o.act == act and steps < MAX_STEPS and not (tracker.bosses and act < 3):
+        used = 0  # potions
+        while not o.done and o.act == act and steps < MAX_STEPS and not tracker.fights_won:
             if steps == start:
                 self.b.reseed(future)
             if steps < start:
@@ -85,13 +87,15 @@ class Playouts:
             else:
                 a = (agent if planning else self.best).choose(o)
             before, action = o, o.actions[a]
+            used += steps >= start and action.kind == "use_potion"
             o = self.b.step(action)
             tracker.step(o)
             if steps >= start and planning:
                 made.append(a)
                 planning = not reveals(before, action, o)
             steps += 1
-        won = tracker.bosses > 0 or bool(o.victory)
+        won = tracker.fights_won > 0 or bool(o.victory)
+        boss = tracker.boss_damage > 0 or tracker.bosses > 0
         hp, max_hp = o.hp or 0, max(1, o.max_hp or 1)
         if won and not o.done:  # go on to the map, where the engine can drop a run cheaply
             for _ in range(40):
@@ -99,7 +103,10 @@ class Playouts:
                     break
                 o = self.b.step(o.actions[self.best.choose(o)])
         dealt = min(1.0, tracker.boss_damage / BOSS_DAMAGE.get(act, 520.0))
-        return (1.0 + 0.3 * hp / max_hp if won else 0.4 * dealt), tuple(made)
+        if not won:
+            return 0.4 * dealt, tuple(made)
+        # After a normal fight the run goes on, so a potion has to be worth its use.
+        return 1.0 + 0.3 * hp / max_hp - (0.0 if boss else POTION * used), tuple(made)
 
 
 class Search:
@@ -147,8 +154,11 @@ class Search:
                 "score": float(np.nanmean(scores[best])), "tried": len(scores)}
 
 
-def play_boss(bridge, net, save: str, seed: int = 1, resume_room: bool = False) -> dict:
-    """Play a whole fight from a save made just before it, looking ahead at every plan."""
+def play_fight(bridge, net, save: str, seed: int = 1, resume_room: bool = False,
+               node: int | None = None) -> dict:
+    """Play a whole fight from a save made just before it, looking ahead at every plan.
+
+    ``node``: the map node to take first (default: the network's choice)."""
     p = Playouts(bridge, net)
 
     def run_all(jobs):
@@ -170,6 +180,9 @@ def play_boss(bridge, net, save: str, seed: int = 1, resume_room: bool = False) 
     changed = 0
     o = bridge.load(save, resume_room=resume_room)
     act = o.act
+    if node is not None:
+        choices.append(node)
+        o = bridge.step(o.actions[node])
     while True:
         # Repeat the choices, then let the network handle what is not searched.
         while not o.done and o.act == act and o.screen != core.COMBAT and (
