@@ -170,6 +170,13 @@ class HeadlessBridge:
             raise RuntimeError(f"engine could not load: {self._state}"[:300])
         return obs
 
+    def reseed(self, seed: int) -> None:
+        """Change what is still random in the current fight (draw order, enemy choices, ...).
+        The hand and the shown intents stay (needs the sts2-cli patch)."""
+        resp = self._send({"cmd": "reseed", "seed": int(seed)})
+        if resp.get("type") != "ok":
+            raise RuntimeError(f"engine could not reseed: {resp}"[:300])
+
     def _begin(self, cmd: dict) -> Observation:
         # A fight left in the middle keeps engine tasks waiting, and later fights in the same
         # process would then end at once. Use a fresh engine after an abandoned fight.

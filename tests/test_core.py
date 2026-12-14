@@ -460,3 +460,37 @@ def test_boss_damage_is_rewarded_even_in_a_loss():
     assert fight([520, 260], False) == pytest.approx(0.5 * s.damage - s.death)
     assert fight([520, 416, 500, 100], False) < s.damage  # healing cannot be farmed past the cap
     assert fight([520, 260], True) == pytest.approx(s.victory + s.combat + s.boss + s.damage)
+
+
+def test_boss_search_ignores_what_it_cannot_know():
+    """Two ways to play a one-turn fight: "lucky" wins only in the real future, "solid" in all."""
+    from sts2ai.agents.ppo import EntityNet
+    from sts2ai.search import BossSearch
+
+    class Fight:
+        def load(self, save):
+            self.future, self.plan = 0, None
+            return self._obs()
+
+        def reseed(self, seed):
+            self.future = seed + 1
+
+        def _obs(self, done=False, win=False):
+            acts = [Action("play_card", {"card_index": i}, {}, label) for i, label in
+                    enumerate(("lucky", "solid"))] if self.plan is None else []
+            return Observation(screen="game_over" if done else "combat", act=3, floor=15, hp=40,
+                               max_hp=80, gold=0, raw={"enemies": [{"hp": 500}]}, victory=win,
+                               actions=[*acts, Action("end_turn", {}, {})])
+
+        def step(self, a):
+            if a.kind == "play_card":
+                self.plan = a.label
+                return self._obs()
+            if self.plan and not getattr(self, "second", False):
+                self.second = True  # the turn is over: the future decides during the next one
+                return self._obs()
+            self.second = False
+            return self._obs(True, self.plan == "solid" or (self.plan == "lucky" and not self.future))
+    s = BossSearch(Fight(), EntityNet(), plans=30)
+    r = s.fight("x")
+    assert r["won"] and r["choices"][0] == 1
