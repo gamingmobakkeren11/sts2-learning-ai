@@ -29,7 +29,8 @@ if __name__ == "__main__":
     ap.add_argument("--open-potion-runs", type=int, default=0,
                     help="PPO の前に、ポーションを先に使う手も試すように調整するためのラン数")
     ap.add_argument("--rewards", choices=sorted(SCHEMES), default="standard",
-                    help="報酬の付け方（boss: エリートを控えめに、ボスとランの勝利を大きく）")
+                    help="報酬の付け方（boss: エリートを控えめに、ボスとランの勝利を大きく。"
+                         "damage: さらに、負けてもボスに与えたダメージを評価する）")
     ap.add_argument("--gamma", type=float, default=GAMMA,
                     help="先の報酬をどれだけ重く見るか（1 に近いほど先まで見る）")
     ap.add_argument("--boss-runs", type=int, default=0,
@@ -38,6 +39,8 @@ if __name__ == "__main__":
                     help="報酬を変えたとき、PPO の前に価値の見積もりを学び直すためのラン数")
     ap.add_argument("--facing", action="store_true",
                     help="クラッシャーとロケット戦で、背後にいる敵を見分ける入力を使う")
+    ap.add_argument("--entropy", type=float, default=0.01,
+                    help="いろいろな手を試す強さ（小さいほど、良いと思う手に絞る）")
     ap.add_argument("--logs", default="logs/ppo_headless")
     args = ap.parse_args()
     rep = train(args.cli_dir, args.model, workers=args.workers, minutes=args.minutes,
@@ -45,6 +48,6 @@ if __name__ == "__main__":
                 eval_runs=args.eval_runs, character=args.character, log_dir=args.logs,
                 resume=args.resume, init=args.init, open_potion_runs=args.open_potion_runs,
                 rewards=args.rewards, gamma=args.gamma, boss_runs=args.boss_runs,
-                refit_runs=args.refit_runs, facing=args.facing,
+                refit_runs=args.refit_runs, facing=args.facing, entropy=args.entropy,
                 log=lambda m: print(m, flush=True))
     print(json.dumps(rep, ensure_ascii=False, indent=1))

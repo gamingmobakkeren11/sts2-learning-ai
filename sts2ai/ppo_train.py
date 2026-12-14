@@ -414,7 +414,7 @@ def train(cli_dir: str, model_path: str, workers: int = 8, minutes: float = 30.0
           character: str = "Ironclad", log_dir: str = "logs/ppo_headless",
           resume: bool = False, init: str | None = None, open_potion_runs: int = 0,
           rewards: str = "standard", gamma: float = GAMMA, boss_runs: int = 0,
-          refit_runs: int = 0, facing: bool = False,
+          refit_runs: int = 0, facing: bool = False, entropy: float = 0.01,
           log=print) -> dict:
     torch.set_num_threads(max(1, min(8, os.cpu_count() or 1)))
     os.makedirs(log_dir, exist_ok=True)
@@ -507,7 +507,7 @@ def train(cli_dir: str, model_path: str, workers: int = 8, minutes: float = 30.0
             all_ppo += [o["result"] for o in outs if o["start"] is None]
             fights = {a: [o["result"]["bosses"] > 0 for o in outs
                           if o["start"] and o["result"].get("first_act") == a] for a in BOSS_SHARE}
-            st = ppo_update(net, opt, outs, gamma=gamma)
+            st = ppo_update(net, opt, outs, gamma=gamma, ent_coef=entropy)
             save_model(net, model_path, {"phase": "ppo", "ppo_runs": len(all_ppo), "version": ver})
             fcsv.flush()
             while len(all_ppo) >= (len(blocks) + 1) * 1000:

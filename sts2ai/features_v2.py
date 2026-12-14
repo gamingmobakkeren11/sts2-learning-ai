@@ -53,7 +53,8 @@ S_INT = 2 * N_DECK + N_HAND + N_RELICS + N_POWERS + 1 + N_ENEMIES + N_ENEMIES * 
 # float layout: global | player power amounts | enemy numbers | enemy power amounts
 S_FLOAT = N_GLOBAL + N_POWERS + N_ENEMIES * N_ENEMY_NUM + N_ENEMIES * N_EPOW
 A_INT = 5  # three cards | item (relic, potion, event option) | target enemy slot + 1
-A_FLOAT = N_ACTION_NUM
+N_TURN_NUM = 4  # Crusher/Rocket: what an action does to the side the player looks at
+A_FLOAT = N_ACTION_NUM + N_TURN_NUM
 
 _IDX = {name: {v: i for i, v in enumerate(vocab)} for name, vocab in {
     "intent": INTENTS, "type": CARD_TYPES, "rarity": RARITIES, "target": TARGETS,
@@ -124,6 +125,24 @@ def _intent(it: dict) -> tuple[str, float, float]:
         return t, _num(it["damage"]), _num(it.get("hits"), 1.0)
     nums = re.findall(r"\d+", str(it.get("label", "")))
     return t, float(nums[0]) if nums else 0.0, float(nums[1]) if len(nums) > 1 else 1.0
+
+
+def _damage(e: dict) -> float:
+    return sum(d * h for _, d, h in map(_intent, e.get("intents") or []))
+
+
+def after_turning(enemies: list[dict], facing: str, to: str) -> float:
+    """Damage the enemies intend once the player looks at ``to``.
+
+    The intents already include the 50% for the enemy behind the player, so only the enemies
+    whose place changes have to be corrected."""
+    total = 0.0
+    for e in enemies:
+        d, side = _damage(e), turned_to(e.get("powers") or e.get("status"))
+        if side and to != facing:
+            d = d / 1.5 if side == to else d * 1.5
+        total += d
+    return total
 
 
 def _amount(x: float) -> float:
@@ -299,6 +318,17 @@ class Encoder:
                                 (raw.get("player") or {}).get("status")))
         for k, a in enumerate(obs.actions):
             self._action(obs, a, I[k], F[k], enemies, hand, mine)
+        facing = _facing(raw) if self.facing and in_combat else None
+        if facing:
+            now = after_turning(enemies, facing, facing)
+            block = _num((raw.get("player") or {}).get("block"))
+            for k in range(n):
+                t = int(I[k, 4]) - 1
+                to = (turned_to(enemies[t].get("powers") or enemies[t].get("status"))
+                      if t >= 0 else None) or facing
+                then = after_turning(enemies, facing, to)
+                F[k, N_ACTION_NUM:] = [float(to != facing), then / 30.0, (then - now) / 10.0,
+                                       max(0.0, then - block) / max(1.0, _num(obs.hp, 1))]
         return I, F
 
     def _action(self, obs, a: Action, I, F, enemies, hand, mine) -> None:
@@ -374,7 +404,7 @@ class Encoder:
         i += 6
         for k, c in enumerate(cards[:3]):
             I[k] = _h(norm_id(c.get("id")), CARD_VOCAB)
-            F[i:] += self.card_numbers(c) / min(3, len(cards))
+            F[i:i + N_CARD_NUM] += self.card_numbers(c) / min(3, len(cards))
 
     @staticmethod
     def _cards(raw: dict) -> list[dict]:

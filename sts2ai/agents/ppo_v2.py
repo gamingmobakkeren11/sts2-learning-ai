@@ -65,6 +65,7 @@ class EntityNet(nn.Module):
                 pid = f"BACK_ATTACK_{side}"
                 self.ident.weight[fv._h(pid + fv.BEHIND, fv.ID_VOCAB)] = \
                     self.ident.weight[fv._h(pid, fv.ID_VOCAB)] / 5.0
+            self.act[0].weight[:, fv.N_ACTION_NUM:fv.A_FLOAT] = 0.0
 
     def config(self) -> dict:
         return {"emb": self.emb, "hidden": self.hidden, "card_table": self.card_table,

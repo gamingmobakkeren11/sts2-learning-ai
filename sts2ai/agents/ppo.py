@@ -20,6 +20,7 @@ import torch
 from torch import nn
 
 from .. import core
+from .. import features_v2 as fv
 from ..core import Observation
 from ..features import feature_dim, featurize, state_features
 from .ppo_v2 import EntityNet
@@ -87,7 +88,13 @@ def load_model(path: str) -> tuple[Net, dict]:
     ck = retry_locked(lambda: torch.load(path, map_location="cpu", weights_only=True))
     if ck.get("version", 1) == 2:
         net: Net = EntityNet(ck["card_table"], ck["emb"], ck["hidden"])
-        if ck["layout"] != net.config()["layout"]:
+        if ck["layout"] == [*net.config()["layout"][:3], fv.N_ACTION_NUM]:
+            # From before the facing numbers of an action: add them with no effect.
+            w = ck["state_dict"]["act.0.weight"]
+            ck["state_dict"]["act.0.weight"] = torch.cat(
+                [w[:, :fv.N_ACTION_NUM], w.new_zeros(len(w), fv.N_TURN_NUM),
+                 w[:, fv.N_ACTION_NUM:]], 1)
+        elif ck["layout"] != net.config()["layout"]:
             raise ValueError("model was trained with a different feature layout")
         net.encoder.facing = ck.get("facing", False)
     else:

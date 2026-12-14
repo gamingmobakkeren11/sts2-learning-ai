@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 from sts2ai import core
 from sts2ai.agents import LinearPGAgent, RuleAgent
@@ -421,3 +422,41 @@ def test_live_facing_follows_the_last_target(monkeypatch):
     assert b.step(hit).raw["_ai"]["facing"] == "Left"
     state["battle"]["enemies"].pop(0)  # Crusher dies: turn to Rocket
     assert b.observe().raw["_ai"]["facing"] == "Right"
+
+
+def test_actions_show_the_damage_after_turning():
+    from sts2ai import features_v2 as fv
+    card = {"index": 0, "id": "STRIKE", "name": "x", "cost": "1", "can_play": True,
+            "target_type": "AnyEnemy", "type": "Attack"}
+
+    def numbers(raw):  # facing right: Crusher's 18 includes the 50% from behind
+        enc = fv.Encoder()
+        enc.facing = True
+        o = LiveBridge()._parse(raw)
+        _, f = enc.actions(o)
+        return {(a.kind, a.params.get("target_index")): f[k, fv.N_ACTION_NUM:]
+                for k, a in enumerate(o.actions)}
+    live, engine = _crab_fight(), _crab_fight("Right")
+    for raw in (live, engine):
+        raw["player"]["hand"] = [card]
+        got = numbers(raw)
+        assert got[("play_card", 0)] == pytest.approx([1, 16.5 / 30, -4.5 / 10, 16.5 / 60])
+        assert got[("play_card", 1)] == pytest.approx([0, 21 / 30, 0, 21 / 60])
+        assert got[("end_turn", None)] == pytest.approx([0, 21 / 30, 0, 21 / 60])
+
+
+def test_boss_damage_is_rewarded_even_in_a_loss():
+    from sts2ai.rewards import SCHEMES, RewardTracker
+
+    def fight(hps, win):
+        def obs(hp, screen="combat", **kw):
+            return Observation(screen=screen, hp=80, max_hp=80, act=3, floor=15, gold=0, **kw,
+                               raw={"context": {"room_type": "Boss"}, "enemies": [{"hp": hp}]})
+        t = RewardTracker("damage")
+        t.reset(obs(hps[0]))
+        total = sum(t.step(obs(h)) for h in hps[1:])
+        return total + t.step(obs(0, "game_over", victory=win))
+    s = SCHEMES["damage"]
+    assert fight([520, 260], False) == pytest.approx(0.5 * s.damage - s.death)
+    assert fight([520, 416, 500, 100], False) < s.damage  # healing cannot be farmed past the cap
+    assert fight([520, 260], True) == pytest.approx(s.victory + s.combat + s.boss + s.damage)
