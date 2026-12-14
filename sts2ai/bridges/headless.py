@@ -163,9 +163,13 @@ class HeadlessBridge:
         if not resp.get("success"):
             raise RuntimeError(f"engine could not save: {resp}"[:300])
 
-    def load(self, path: str) -> Observation:
-        """Continue a run from a file written by ``save`` (needs the sts2-cli patch)."""
-        obs = self._begin({"cmd": "load_save", "path": os.path.abspath(path)})
+    def load(self, path: str, resume_room: bool = False) -> Observation:
+        """Continue a run from a file written by ``save`` (needs the sts2-cli patch).
+
+        ``resume_room``: the file was written by the real game, which saves when a room is
+        entered; start that room from its beginning."""
+        obs = self._begin({"cmd": "load_save", "path": os.path.abspath(path),
+                           "resume_room": resume_room})
         if self._state.get("type") == "error":
             raise RuntimeError(f"engine could not load: {self._state}"[:300])
         return obs
@@ -299,6 +303,8 @@ class HeadlessBridge:
             for c in s.get("hand", []):
                 if not c.get("can_play") or _cost(c) > energy:
                     continue
+                if c.get("target_type") == "AnyEnemy" and not enemies:
+                    continue  # between two phases of a boss: nobody to aim at
                 if c.get("target_type") == "AnyEnemy" and len(enemies) > 1:
                     for ti, e in enumerate(enemies):
                         acts.append(_a("play_card", "play_card",
@@ -311,6 +317,8 @@ class HeadlessBridge:
             # Potions (do not cost energy).
             for p in (s.get("player") or {}).get("potions", []) or []:
                 if p is None or "index" not in p:
+                    continue
+                if p.get("target_type") == "AnyEnemy" and not enemies:
                     continue
                 if p.get("target_type") == "AnyEnemy" and len(enemies) > 1:
                     for ti, e in enumerate(enemies):

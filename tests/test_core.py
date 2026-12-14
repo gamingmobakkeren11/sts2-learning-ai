@@ -465,11 +465,11 @@ def test_boss_damage_is_rewarded_even_in_a_loss():
 def test_boss_search_ignores_what_it_cannot_know():
     """Two ways to play a one-turn fight: "lucky" wins only in the real future, "solid" in all."""
     from sts2ai.agents.ppo import EntityNet
-    from sts2ai.search import BossSearch
+    from sts2ai.search import play_boss
 
     class Fight:
-        def load(self, save):
-            self.future, self.plan = 0, None
+        def load(self, save, resume_room=False):
+            self.future, self.plan, self.second = 0, None, False
             return self._obs()
 
         def reseed(self, seed):
@@ -486,11 +486,107 @@ def test_boss_search_ignores_what_it_cannot_know():
             if a.kind == "play_card":
                 self.plan = a.label
                 return self._obs()
-            if self.plan and not getattr(self, "second", False):
+            if self.plan and not self.second:
                 self.second = True  # the turn is over: the future decides during the next one
                 return self._obs()
             self.second = False
             return self._obs(True, self.plan == "solid" or (self.plan == "lucky" and not self.future))
-    s = BossSearch(Fight(), EntityNet(), plans=30)
-    r = s.fight("x")
+
+        def close(self):
+            pass
+    r = play_boss(Fight(), EntityNet(), "x")
+    assert not r["failures"]
     assert r["won"] and r["choices"][0] == 1
+
+
+def _engine_fight(hand, enemies, energy=3, rnd=1, potions=()):
+    raw = {"decision": "combat_play", "context": {"act": 3, "floor": 15, "room_type": "Boss"},
+           "round": rnd, "energy": energy, "hand": [
+               {"index": i, "id": f"CARD.{c}", "name": c, "cost": 1, "can_play": True,
+                "upgraded": False, "target_type": t} for i, (c, t) in enumerate(hand)],
+           "enemies": [{"index": i, "id": n, "name": n, "hp": hp, "max_hp": 100, "block": 0,
+                        "intents": [{"type": "Attack", "damage": 5, "hits": 2}]}
+                       for i, (n, hp) in enumerate(enemies)],
+           "player": {"hp": 50, "max_hp": 80, "block": 0, "gold": 0, "potions": [
+               {"index": i, "id": p, "name": p, "target_type": "Self"}
+               for i, p in enumerate(potions)]},
+           "draw_pile_count": 9, "discard_pile_count": 0}
+    return HeadlessBridge(".")._parse(raw)
+
+
+def _live_fight(hand, enemies, energy=3, rnd=1, potions=()):
+    raw = {"state_type": "boss", "run": {"act": 3, "floor": 48}, "player": {
+        "hp": 50, "max_hp": 80, "block": 0, "energy": energy, "gold": 0, "hand": [
+            {"index": i, "id": c, "name": c, "cost": "1", "can_play": True, "is_upgraded": False,
+             "target_type": t} for i, (c, t) in enumerate(hand)],
+        "draw_pile_count": 9, "discard_pile_count": 0, "status": [], "potions": [
+            {"slot": s, "id": p, "name": p, "target_type": "Self", "can_use_in_combat": True}
+            for s, p in potions]},
+        "battle": {"round": rnd, "turn": "player", "is_play_phase": True, "enemies": [
+            {"entity_id": f"{n}_{i}", "name": n, "hp": hp, "max_hp": 100, "block": 0,
+             "status": [], "intents": [{"type": "Attack", "label": "5x2"}]}
+            for i, (n, hp) in enumerate(enemies)]}}
+    return LiveBridge()._parse(raw)
+
+
+def _lookahead(tmp_path, twin_states, live=None, save="run.save"):
+    from sts2ai.lookahead import LookaheadAgent
+
+    class Twin:
+        def load(self, path, resume_room=False):
+            assert resume_room and path != str(tmp_path / save)  # only a copy is opened
+            self.states = list(twin_states)
+            return self.states.pop(0)
+
+        def step(self, a):
+            return self.states.pop(0)
+
+        def close(self):
+            pass
+
+    class First:
+        name = "first"
+
+        def choose(self, obs):
+            return 0
+
+        def end_run(self, result):
+            pass
+    (tmp_path / save).write_text("{}")
+    logs = []
+    return LookaheadAgent(First(), live, Twin(), find_save=lambda: str(tmp_path / save),
+                          copy_dir=str(tmp_path / "copies"), log=logs.append, patience=0), logs
+
+
+def test_lookahead_sends_the_twins_choice_to_the_game(tmp_path):
+    hand, two = [("STRIKE", "AnyEnemy"), ("DEFEND", "Self")], [("QUEEN", 90), ("GUARD", 20)]
+    e1 = _engine_fight(hand, two, potions=["FIRE"])
+    e2 = _engine_fight(hand[1:], [("QUEEN", 84), ("GUARD", 20)], energy=2, potions=["FIRE"])
+    agent, logs = _lookahead(tmp_path, [e1, e2, e2])
+    o1 = _live_fight(hand, two, potions=[(2, "FIRE")])
+    i = agent.choose(o1)
+    assert o1.actions[i].payload == {"action": "play_card", "card_index": 0, "target": "QUEEN_0"}
+    # The game missed it: the same action again, not the next one.
+    again = _live_fight(hand, two, potions=[(2, "FIRE")])
+    again.actions = [a for a in again.actions if a.payload != o1.actions[i].payload]
+    agent.patience = 0
+    assert again.actions[agent.choose(again)].payload == o1.actions[i].payload
+    agent.agent.choose = lambda obs: next(  # now the potion: engine number 0 is slot 2
+        k for k, a in enumerate(obs.actions) if a.kind == "use_potion")
+    o2 = _live_fight(hand[1:], [("QUEEN", 84), ("GUARD", 20)], energy=2, potions=[(2, "FIRE")])
+    assert o2.actions[agent.choose(o2)].payload == {"action": "use_potion", "slot": 2}
+    assert agent.on and not logs
+    agent.close()
+
+
+def test_lookahead_gives_up_when_the_fights_differ(tmp_path):
+    hand = [("STRIKE", "AnyEnemy")]
+    o = _live_fight(hand, [("QUEEN", 90)])
+
+    class Live:
+        def observe(self):
+            return _live_fight(hand, [("QUEEN", 90)])
+    agent, logs = _lookahead(tmp_path, [_engine_fight(hand, [("QUEEN", 77)])], Live())
+    assert o.actions[agent.choose(o)].kind == "play_card"  # the plain agent's choice
+    assert not agent.on and "77" in logs[0]
+    agent.close()

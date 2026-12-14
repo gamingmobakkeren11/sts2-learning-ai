@@ -136,12 +136,16 @@ index 7017644..46fa435 100644
  }
  
 diff --git a/src/Sts2Headless/Program.cs b/src/Sts2Headless/Program.cs
-index 68d74ca..7bbb289 100644
+index 68d74ca..8faded8 100644
 --- a/src/Sts2Headless/Program.cs
 +++ b/src/Sts2Headless/Program.cs
-@@ -158,6 +158,12 @@ class Program
+@@ -156,8 +156,15 @@ class Program
+                 if (saveJson == null)
+                     return new Dictionary<string, object?> { ["type"] = "error", ["message"] = "Provide 'path' or 'json' for load_save" };
                  var loadLang = cmd.TryGetProperty("lang", out var le) ? (le.GetString() ?? "en") : "en";
-                 return sim.LoadSave(saveJson, loadLang);
+-                return sim.LoadSave(saveJson, loadLang);
++                var resumeRoom = cmd.TryGetProperty("resume_room", out var rr) && rr.GetBoolean();
++                return sim.LoadSave(saveJson, loadLang, resumeRoom);
              }
 +            case "get_state": // re-read the current decision without acting (used after a rejected action)
 +                return sim.GetState();
@@ -152,18 +156,22 @@ index 68d74ca..7bbb289 100644
              case "get_map":
                  return sim.GetFullMap();
  
-@@ -186,6 +192,9 @@ class Program
+@@ -186,6 +193,13 @@ class Program
                  return sim.SetDrawOrder(cards);
              }
  
 +            case "reseed":
 +                return sim.Reseed(cmd.TryGetProperty("seed", out var rs) ? rs.GetUInt64() : 0);
 +
++            case "write_room_save":
++                return sim.SaveEnteringRoom(cmd.GetProperty("col").GetInt32(), cmd.GetProperty("row").GetInt32(),
++                    cmd.GetProperty("path").GetString()!);
++
              case "write_continue_save":
              {
                  var outputPath = cmd.TryGetProperty("path", out var op) ? op.GetString() : null;
 diff --git a/src/Sts2Headless/RunSimulator.cs b/src/Sts2Headless/RunSimulator.cs
-index 1b2c41e..563f5d1 100644
+index 1b2c41e..db00375 100644
 --- a/src/Sts2Headless/RunSimulator.cs
 +++ b/src/Sts2Headless/RunSimulator.cs
 @@ -227,16 +227,38 @@ public class RunSimulator
@@ -214,7 +222,7 @@ index 1b2c41e..563f5d1 100644
              LocPatches._bundleSimRef = this;
  
              // Now we should be at the map — detect decision point
-@@ -493,6 +515,34 @@ public class RunSimulator
+@@ -493,15 +515,51 @@ public class RunSimulator
          catch (Exception ex) { return ErrorWithTrace("SetDrawOrder failed", ex); }
      }
  
@@ -247,9 +255,11 @@ index 1b2c41e..563f5d1 100644
 +    }
 +
      // ─── Game actions ───
-     public Dictionary<string, object?> LoadSave(string saveJson, string lang = "en")
+-    public Dictionary<string, object?> LoadSave(string saveJson, string lang = "en")
++    public Dictionary<string, object?> LoadSave(string saveJson, string lang = "en", bool resumeRoom = false)
      {
-@@ -501,7 +551,15 @@ public class RunSimulator
+         try
+         {
              _loc.Lang = lang;
              EnsureModelDbInitialized();
  
@@ -274,7 +284,48 @@ index 1b2c41e..563f5d1 100644
              LocPatches._bundleSimRef = this;
  
              var savedRoom = _runState.CurrentRoom;
-@@ -1193,8 +1251,8 @@ public class RunSimulator
+@@ -575,6 +633,19 @@ public class RunSimulator
+                 Log($"Preserving saved room: {savedRoom.GetType().Name}");
+             }
+ 
++            if (resumeRoom)
++            {
++                // The real game saves when a room is entered, before anything in it happens, with
++                // the room as the last visited one. Enter it the way "Continue" does.
++                _rewardsProcessed = false;
++                _pendingCardReward = null;
++                _pendingRewards = null;
++                _lastKnownHp = _runState.Players[0].Creature?.CurrentHp ?? 0;
++                RunManager.Instance.LoadIntoLatestMapCoord(null).GetAwaiter().GetResult();
++                _syncCtx.Pump();
++                WaitForActionExecutor();
++            }
++
+             return DetectDecisionPoint();
+         }
+         catch (Exception ex)
+@@ -862,6 +933,20 @@ public class RunSimulator
+             return ErrorWithTrace("SaveCheckpoint failed", ex);
+         }
+     }
++    /// <summary>Write the save the real game would write on entering a map node (for tests).
++    /// The run must not be continued afterwards.</summary>
++    public Dictionary<string, object?> SaveEnteringRoom(int col, int row, string path)
++    {
++        try
++        {
++            if (_runState == null) return Error("No active run to save");
++            _runState.AddVisitedMapCoord(new MapCoord((byte)col, (byte)row));
++            System.IO.File.WriteAllText(path, SaveManager.ToJson(RunManager.Instance.ToSave(null)));
++            return new Dictionary<string, object?> { ["type"] = "ok" };
++        }
++        catch (Exception ex) { return ErrorWithTrace("SaveEnteringRoom failed", ex); }
++    }
++
+     public Dictionary<string, object?> ExecuteAction(string action, Dictionary<string, object?>? args)
+     {
+         try
+@@ -1193,8 +1278,8 @@ public class RunSimulator
              return Error("buy_card requires 'card_index'");
  
          var idx = Convert.ToInt32(args["card_index"]);
@@ -285,7 +336,7 @@ index 1b2c41e..563f5d1 100644
          if (idx < 0 || idx >= allEntries.Count)
              return Error($"Invalid card index {idx}");
  
-@@ -1204,7 +1262,7 @@ public class RunSimulator
+@@ -1204,7 +1289,7 @@ public class RunSimulator
  
          try
          {
@@ -294,7 +345,7 @@ index 1b2c41e..563f5d1 100644
              _syncCtx.Pump();
              Log($"Bought card: {entry.CreationResult?.Card?.GetType().Name ?? "?"} for {entry.Cost}g");
          }
-@@ -1221,7 +1279,7 @@ public class RunSimulator
+@@ -1221,7 +1306,7 @@ public class RunSimulator
              return Error("buy_relic requires 'relic_index'");
  
          var idx = Convert.ToInt32(args["relic_index"]);
@@ -303,7 +354,7 @@ index 1b2c41e..563f5d1 100644
          if (idx < 0 || idx >= entries.Count) return Error($"Invalid relic index {idx}");
  
          var entry = entries[idx];
-@@ -1234,8 +1292,8 @@ public class RunSimulator
+@@ -1234,8 +1319,8 @@ public class RunSimulator
              // Adroit, #80). Run the purchase on a background task and yield as soon as a
              // pending selection appears so the caller can resolve it; the background task
              // continues once the selector's TCS is fed by select_cards.
@@ -314,7 +365,7 @@ index 1b2c41e..563f5d1 100644
              for (int i = 0; i < 100; i++)
              {
                  _syncCtx.Pump();
-@@ -1266,7 +1324,7 @@ public class RunSimulator
+@@ -1266,7 +1351,7 @@ public class RunSimulator
              return Error("buy_potion requires 'potion_index'");
  
          var idx = Convert.ToInt32(args["potion_index"]);
@@ -323,7 +374,7 @@ index 1b2c41e..563f5d1 100644
          if (idx < 0 || idx >= entries.Count) return Error($"Invalid potion index {idx}");
  
          var entry = entries[idx];
-@@ -1275,7 +1333,7 @@ public class RunSimulator
+@@ -1275,7 +1360,7 @@ public class RunSimulator
  
          try
          {
@@ -332,7 +383,7 @@ index 1b2c41e..563f5d1 100644
              _syncCtx.Pump();
              Log($"Bought potion: {entry.Model.GetType().Name} for {entry.Cost}g");
          }
-@@ -1293,14 +1351,14 @@ public class RunSimulator
+@@ -1293,14 +1378,14 @@ public class RunSimulator
          if (_runState?.CurrentRoom is not MerchantRoom merchantRoom)
              return Error("Not in a shop");
  
@@ -350,7 +401,7 @@ index 1b2c41e..563f5d1 100644
              for (int i = 0; i < 100; i++)
              {
                  _syncCtx.Pump();
-@@ -1583,7 +1641,7 @@ public class RunSimulator
+@@ -1583,7 +1668,7 @@ public class RunSimulator
      private Dictionary<string, object?> DoLeaveRoom(Player player)
      {
          Log("Leaving room");
@@ -359,7 +410,7 @@ index 1b2c41e..563f5d1 100644
          catch { }
          _syncCtx.Pump();
          WaitForActionExecutor();
-@@ -1657,7 +1715,7 @@ public class RunSimulator
+@@ -1657,7 +1742,7 @@ public class RunSimulator
              }
          }
  
@@ -368,7 +419,7 @@ index 1b2c41e..563f5d1 100644
          WaitForActionExecutor();
          return DetectDecisionPoint();
      }
-@@ -1666,6 +1724,13 @@ public class RunSimulator
+@@ -1666,6 +1751,13 @@ public class RunSimulator
  
      #region Decision Point Detection
  
@@ -382,7 +433,7 @@ index 1b2c41e..563f5d1 100644
      private Dictionary<string, object?> DetectDecisionPoint()
      {
          if (_runState == null)
-@@ -1694,6 +1759,7 @@ public class RunSimulator
+@@ -1694,6 +1786,7 @@ public class RunSimulator
                      var bkws = card.Keywords?.Where(k => k != CardKeyword.None).Select(k => k.ToString()).ToList();
                      return new Dictionary<string, object?>
                      {
@@ -390,7 +441,7 @@ index 1b2c41e..563f5d1 100644
                          ["name"] = _loc.Card(card.Id.Entry),
                          ["cost"] = card.EnergyCost?.GetResolved() ?? 0,
                          ["type"] = card.Type.ToString(),
-@@ -1764,7 +1830,8 @@ public class RunSimulator
+@@ -1764,7 +1857,8 @@ public class RunSimulator
                  {
                      ["index"] = i,
                      ["id"] = card.Id.ToString(),
@@ -400,7 +451,7 @@ index 1b2c41e..563f5d1 100644
                      ["cost"] = card.EnergyCost?.GetResolved() ?? 0,
                      ["type"] = card.Type.ToString(),
                      ["rarity"] = card.Rarity.ToString(),
-@@ -2081,6 +2148,7 @@ public class RunSimulator
+@@ -2081,6 +2175,7 @@ public class RunSimulator
                  ["type"] = c.Type.ToString(),
                  ["rarity"] = c.Rarity.ToString(),
                  ["can_play"] = c.CanPlay(out _, out _),
@@ -408,7 +459,7 @@ index 1b2c41e..563f5d1 100644
                  ["target_type"] = c.TargetType.ToString(),
                  ["stats"] = stats.Count > 0 ? stats : null,
                  ["description"] = _loc.Bilingual("cards", c.Id.Entry + ".description"),
-@@ -2160,7 +2228,8 @@ public class RunSimulator
+@@ -2160,7 +2255,8 @@ public class RunSimulator
                  // Enemy powers
                  var ePowers = e.Powers?.Select(pw => new Dictionary<string, object?>
                  {
@@ -418,7 +469,7 @@ index 1b2c41e..563f5d1 100644
                      ["description"] = _loc.Bilingual("powers", pw.Id.Entry + ".description"),
                      ["amount"] = pw.Amount,
                  }).ToList();
-@@ -2168,6 +2237,7 @@ public class RunSimulator
+@@ -2168,6 +2264,7 @@ public class RunSimulator
                  return new Dictionary<string, object?>
                  {
                      ["index"] = i,
@@ -426,7 +477,7 @@ index 1b2c41e..563f5d1 100644
                      ["name"] = _loc.Monster(e.Monster?.Id.Entry ?? "UNKNOWN"),
                      ["hp"] = e.CurrentHp,
                      ["max_hp"] = e.MaxHp,
-@@ -2181,9 +2251,12 @@ public class RunSimulator
+@@ -2181,9 +2278,12 @@ public class RunSimulator
          // Player powers/buffs
          var playerPowers = player.Creature?.Powers?.Select(pw => new Dictionary<string, object?>
          {
@@ -439,7 +490,7 @@ index 1b2c41e..563f5d1 100644
          }).ToList();
  
          var result = new Dictionary<string, object?>
-@@ -2372,7 +2445,7 @@ public class RunSimulator
+@@ -2372,7 +2472,7 @@ public class RunSimulator
      {
          try
          {
@@ -448,7 +499,7 @@ index 1b2c41e..563f5d1 100644
              _syncCtx.Pump();
          }
          catch { }
-@@ -2395,7 +2468,7 @@ public class RunSimulator
+@@ -2395,7 +2495,7 @@ public class RunSimulator
              Log($"Event {localEvent?.GetType().Name ?? "null"} finished, proceeding");
              try
              {
@@ -457,7 +508,7 @@ index 1b2c41e..563f5d1 100644
                  _syncCtx.Pump();
              }
              catch { }
-@@ -2585,9 +2658,14 @@ public class RunSimulator
+@@ -2585,9 +2685,14 @@ public class RunSimulator
          };
      }
  
@@ -473,7 +524,7 @@ index 1b2c41e..563f5d1 100644
          if (inv == null) { ForceToMap(); return MapSelectState(); }
  
          var cards = inv.CharacterCardEntries.Concat(inv.ColorlessCardEntries)
-@@ -2620,6 +2698,7 @@ public class RunSimulator
+@@ -2620,6 +2725,7 @@ public class RunSimulator
                  return new Dictionary<string, object?>
                  {
                      ["index"] = i,
@@ -481,7 +532,7 @@ index 1b2c41e..563f5d1 100644
                      ["name"] = _loc.Card(entry),
                      ["type"] = card?.Type.ToString() ?? "?",
                      ["rarity"] = card?.Rarity.ToString() ?? "?",
-@@ -2637,6 +2716,7 @@ public class RunSimulator
+@@ -2637,6 +2743,7 @@ public class RunSimulator
          var relics = inv.RelicEntries.Select((e, i) => new Dictionary<string, object?>
          {
              ["index"] = i,
@@ -489,7 +540,7 @@ index 1b2c41e..563f5d1 100644
              ["name"] = _loc.Relic(e.Model?.Id.Entry ?? "?"),
              ["description"] = _loc.Bilingual("relics", (e.Model?.Id.Entry ?? "?") + ".description"),
              ["cost"] = e.Cost,
-@@ -2646,13 +2726,14 @@ public class RunSimulator
+@@ -2646,13 +2753,14 @@ public class RunSimulator
          var potions = inv.PotionEntries.Select((e, i) => new Dictionary<string, object?>
          {
              ["index"] = i,
@@ -505,7 +556,7 @@ index 1b2c41e..563f5d1 100644
  
          return new Dictionary<string, object?>
          {
-@@ -2662,7 +2743,8 @@ public class RunSimulator
+@@ -2662,7 +2770,8 @@ public class RunSimulator
              ["cards"] = cards,
              ["relics"] = relics,
              ["potions"] = potions,
@@ -515,7 +566,7 @@ index 1b2c41e..563f5d1 100644
              ["player"] = PlayerSummary(player),
          };
      }
-@@ -2691,7 +2773,7 @@ public class RunSimulator
+@@ -2691,7 +2800,7 @@ public class RunSimulator
                  // results, then grant them ourselves after the pick resolves (granting inside the
                  // event — mid action-execution — risks re-entrancy).
                  List<MegaCrit.Sts2.Core.Entities.TreasureRelicPicking.RelicPickingResult>? awarded = null;
@@ -524,7 +575,7 @@ index 1b2c41e..563f5d1 100644
                  relicSync.RelicsAwarded += capture;
                  try
                  {
-@@ -2869,9 +2951,53 @@ public class RunSimulator
+@@ -2869,9 +2978,53 @@ public class RunSimulator
      }
  
      /// <summary>Compute what a card would look like after upgrading (stats + cost + description).</summary>
@@ -579,7 +630,7 @@ index 1b2c41e..563f5d1 100644
          try
          {
              var clone = ModelDb.GetById<CardModel>(card.Id).ToMutable();
-@@ -2921,6 +3047,7 @@ public class RunSimulator
+@@ -2921,6 +3074,7 @@ public class RunSimulator
                  try { foreach (var dv in r.DynamicVars.Values) vars[dv.Name] = (int)dv.BaseValue; } catch { }
                  return new Dictionary<string, object?>
                  {
@@ -587,7 +638,7 @@ index 1b2c41e..563f5d1 100644
                      ["name"] = _loc.Relic(r.Id.Entry),
                      ["description"] = _loc.Bilingual("relics", r.Id.Entry + ".description"),
                      ["vars"] = vars.Count > 0 ? vars : null,
-@@ -2934,6 +3061,7 @@ public class RunSimulator
+@@ -2934,6 +3088,7 @@ public class RunSimulator
                  return new Dictionary<string, object?>
                  {
                      ["index"] = i,
@@ -595,7 +646,7 @@ index 1b2c41e..563f5d1 100644
                      ["name"] = _loc.Potion(p.Id.Entry),
                      ["description"] = _loc.Bilingual("potions", p.Id.Entry + ".description"),
                      ["vars"] = pvars.Count > 0 ? pvars : null,
-@@ -3316,6 +3444,12 @@ public class RunSimulator
+@@ -3316,6 +3471,12 @@ public class RunSimulator
              ResolvePending(selected);
          }
  
@@ -608,7 +659,7 @@ index 1b2c41e..563f5d1 100644
          public void CancelPending()
          {
              ResolvePending(Array.Empty<CardModel>());
-@@ -3613,6 +3747,14 @@ public class RunSimulator
+@@ -3613,6 +3774,14 @@ public class RunSimulator
              }
              catch (Exception ex) { Console.Error.WriteLine($"[WARN] Neutralize patch: {ex.Message}"); }
  
@@ -623,7 +674,7 @@ index 1b2c41e..563f5d1 100644
              // Patch HasEntry to always return true
              PatchMethod(harmony, typeof(LocTable), "HasEntry", nameof(LocPatches.HasEntryPrefix));
  
-@@ -3680,6 +3822,14 @@ public class RunSimulator
+@@ -3680,6 +3849,14 @@ public class RunSimulator
  
  
          /// <summary>Harmony prefix: replace Neutralize.OnPlay with safe damage+weak.</summary>

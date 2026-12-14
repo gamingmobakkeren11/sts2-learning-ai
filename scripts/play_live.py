@@ -16,48 +16,75 @@ from sts2ai.bridges.live import LiveBridge  # noqa: E402
 from sts2ai.core import GAME_OVER, MENU  # noqa: E402
 from sts2ai.runner import play_run  # noqa: E402
 
-ap = argparse.ArgumentParser()
-ap.add_argument("--agent", default="rule", choices=["random", "rule", "linear_pg", "ppo"])
-ap.add_argument("--model", default=None,
-                help="既定: linear_pg は models/linear_pg.json、ppo は models/ppo_headless.pt")
-ap.add_argument("--runs", type=int, default=1)
-ap.add_argument("--url", default="http://localhost:15526")
-ap.add_argument("--logs", default="logs/live")
-ap.add_argument("--wait", action="store_true", help="ゲームが起動するまで待つ")
-ap.add_argument("--raw-log", help="Mod から受け取った状態をそのまま保存する JSONL（調査用）")
-args = ap.parse_args()
 
-bridge = LiveBridge(args.url)
-if args.wait and not bridge.health():
-    print("ゲームの起動を待っています…", flush=True)
-    while not bridge.health():
-        time.sleep(3.0)
-if not bridge.health():
-    sys.exit("Mod に接続できません。ゲームを Mod 有効で起動してください。")
-if args.model is None:
-    args.model = "models/ppo_headless.pt" if args.agent == "ppo" else "models/linear_pg.json"
-if args.raw_log:
-    raw_file = open(args.raw_log, "a", encoding="utf-8")
-    plain_observe = bridge.observe
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--agent", default="rule", choices=["random", "rule", "linear_pg", "ppo"])
+    ap.add_argument("--model", default=None,
+                    help="既定: linear_pg は models/linear_pg.json、ppo は models/ppo_headless.pt")
+    ap.add_argument("--runs", type=int, default=1)
+    ap.add_argument("--url", default="http://localhost:15526")
+    ap.add_argument("--logs", default="logs/live")
+    ap.add_argument("--wait", action="store_true", help="ゲームが起動するまで待つ")
+    ap.add_argument("--raw-log", help="Mod から受け取った状態をそのまま保存する JSONL（調査用）")
+    ap.add_argument("--lookahead", metavar="STS2_CLI_DIR",
+                    help="2・3 幕ボス戦で先読みする（ヘッドレスエンジン sts2-cli のフォルダ。--agent ppo 用）")
+    ap.add_argument("--lookahead-workers", type=int, default=5, help="先読みの並列数")
+    ap.add_argument("--lookahead-seconds", type=float, default=15.0,
+                    help="1 回の先読みにかける時間の上限（超えたら通常の AI の手を使う）")
+    args = ap.parse_args()
+    if args.lookahead and args.agent != "ppo":
+        ap.error("--lookahead は --agent ppo と一緒に使ってください")
 
-    def observe():
-        obs = plain_observe()
-        if obs.screen != MENU:
-            raw_file.write(json.dumps(obs.raw, ensure_ascii=False) + "\n")
-            raw_file.flush()
-        return obs
-    bridge.observe = observe
-agent = make_agent(args.agent, args.model)
+    bridge = LiveBridge(args.url)
+    if args.wait and not bridge.health():
+        print("ゲームの起動を待っています…", flush=True)
+        while not bridge.health():
+            time.sleep(3.0)
+    if not bridge.health():
+        sys.exit("Mod に接続できません。ゲームを Mod 有効で起動してください。")
+    if args.model is None:
+        args.model = "models/ppo_headless.pt" if args.agent == "ppo" else "models/linear_pg.json"
+    if args.raw_log:
+        raw_file = open(args.raw_log, "a", encoding="utf-8")
+        plain_observe = bridge.observe
 
-for n in range(args.runs):
-    print(f"ラン {n + 1}/{args.runs}: ゲームでランを開始してください（待機中）…")
-    while True:
+        def observe():
+            obs = plain_observe()
+            if obs.screen != MENU:
+                raw_file.write(json.dumps(obs.raw, ensure_ascii=False) + "\n")
+                raw_file.flush()
+            return obs
+        bridge.observe = observe
+    agent = make_agent(args.agent, args.model)
+    if args.lookahead:
+        from sts2ai.bridges.headless import HeadlessBridge
+        from sts2ai.lookahead import LookaheadAgent, Pool
+        agent = LookaheadAgent(
+            agent, bridge, HeadlessBridge(args.lookahead),
+            Pool(args.lookahead, args.model, args.lookahead_workers, args.lookahead_seconds),
+            log=lambda m: print(m, flush=True))
+    try:
+        play(args, bridge, agent)
+    finally:
+        if args.lookahead:
+            agent.close()
+
+
+def play(args, bridge, agent) -> None:
+    for n in range(args.runs):
+        print(f"ラン {n + 1}/{args.runs}: ゲームでランを開始してください（待機中）…")
+        while True:
+            obs = bridge.observe()
+            if obs.screen not in (MENU, GAME_OVER) and obs.actions:
+                break
+            time.sleep(1.0)
+        result = play_run(bridge, agent, obs, log_dir=args.logs, verbose=True)
+        print("結果:", result)
         obs = bridge.observe()
-        if obs.screen not in (MENU, GAME_OVER) and obs.actions:
-            break
-        time.sleep(1.0)
-    result = play_run(bridge, agent, obs, log_dir=args.logs, verbose=True)
-    print("結果:", result)
-    obs = bridge.observe()
-    if obs.screen == GAME_OVER:
-        bridge.menu_select("main_menu")
+        if obs.screen == GAME_OVER:
+            bridge.menu_select("main_menu")
+
+
+if __name__ == "__main__":  # the look-ahead starts processes that import this file
+    main()
