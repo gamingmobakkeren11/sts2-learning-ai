@@ -590,3 +590,13 @@ def test_lookahead_gives_up_when_the_fights_differ(tmp_path):
     assert o.actions[agent.choose(o)].kind == "play_card"  # the plain agent's choice
     assert not agent.on and "77" in logs[0]
     agent.close()
+
+
+def test_a_plan_stops_when_luck_goes_another_way():
+    from sts2ai.search import fits, step_of
+    hand = [("STRIKE", "AnyEnemy"), ("DEFEND", "Self")]
+    planned = _engine_fight(hand, [("QUEEN", 90), ("GUARD", 20)])
+    k = next(i for i, a in enumerate(planned.actions) if a.label.startswith("DEFEND"))
+    step = step_of(planned, k)
+    assert fits(_engine_fight(hand, [("QUEEN", 70), ("GUARD", 20)]), step)
+    assert not fits(_engine_fight(hand, [("QUEEN", 90)]), step)  # the list of choices moved

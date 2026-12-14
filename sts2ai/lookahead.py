@@ -29,7 +29,7 @@ from .core import Action, Observation
 from .features import _enemies, _num
 from .features_v2 import _intent, _power_list, norm_id
 from .rewards import _AFTER_COMBAT
-from .search import Playouts, Search, hand_of
+from .search import Playouts, Search, fits, hand_of
 
 FIGHT = {core.COMBAT, core.HAND_SELECT, core.CARD_SELECT}
 
@@ -288,8 +288,9 @@ class LookaheadAgent:
         if twin.screen != core.COMBAT:
             self.plan = []
             return self.agent.choose(twin)
-        if self.plan:
-            return self.plan.pop(0)
+        if self.plan and fits(twin, self.plan[0]):
+            return self.plan.pop(0)[0]
+        self.plan = []
         room = str(((twin.raw or {}).get("context") or {}).get("room_type") or "").lower()
         wanted = self.every_fight or room == "boss" and twin.act in self.acts
         if self.pool is None or not wanted or len(twin.actions) == 1:
@@ -310,7 +311,7 @@ class LookaheadAgent:
         self.log(f"[先読み] {found['tried']} 通りを比較、{time.monotonic() - t:.1f} 秒"
                  + ("" if found["own"] else f"、別の手に変更（+{found['gain']:.2f}）"))
         self.plan = list(found["plan"])
-        return self.plan.pop(0)
+        return self.plan.pop(0)[0]
 
     # --- the same action in the game -------------------------------------------
     def _translate(self, twin: Observation, a: Action, obs: Observation) -> int | None:

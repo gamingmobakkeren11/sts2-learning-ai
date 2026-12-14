@@ -43,6 +43,17 @@ def reveals(before: core.Observation, action: core.Action, after: core.Observati
     return sorted(hand) != sorted(hand_of(after))
 
 
+def step_of(obs: core.Observation, i: int) -> tuple[int, str]:
+    """A step of a plan: the choice, and what it meant when the plan was made."""
+    a = obs.actions[i]
+    return i, f"{len(obs.actions)} {a.kind} {a.label} {sorted(a.params.items())}"
+
+
+def fits(obs: core.Observation, step: tuple[int, str]) -> bool:
+    """Is it still the same choice? Not if luck went another way, e.g. a random target died."""
+    return step[0] < len(obs.actions) and step_of(obs, step[0]) == step
+
+
 class Playouts:
     """Plays fights to the end from (save, choices so far). One engine, one network."""
 
@@ -82,8 +93,8 @@ class Playouts:
                 self.b.reseed(future)
             if steps < start:
                 a = prefix[steps]
-            elif steps - start < len(plan) and plan[steps - start] < len(o.actions):
-                a = plan[steps - start]
+            elif steps - start < len(plan) and fits(o, plan[steps - start]):
+                a = plan[steps - start][0]
             else:
                 a = (agent if planning else self.best).choose(o)
             before, action = o, o.actions[a]
@@ -91,7 +102,7 @@ class Playouts:
             o = self.b.step(action)
             tracker.step(o)
             if steps >= start and planning:
-                made.append(a)
+                made.append(step_of(before, a))
                 planning = not reveals(before, action, o)
             steps += 1
         won = tracker.fights_won > 0 or bool(o.victory)
@@ -192,14 +203,16 @@ def play_fight(bridge, net, save: str, seed: int = 1, resume_room: bool = False,
         if o.done or o.act != act or o.screen != core.COMBAT or len(choices) > MAX_STEPS:
             break
         if len(o.actions) == 1:
-            plan = {"plan": (0,), "own": True}
+            plan = {"plan": (step_of(o, 0),), "own": True}
         else:
-            plan = s.plan(save, choices, resume_room) or {"plan": (p.best.choose(o),), "own": True}
+            plan = s.plan(save, choices, resume_room) or {"plan": (step_of(o, p.best.choose(o)),), "own": True}
             o = replay()
         changed += not plan["own"]
-        for a in plan["plan"]:
-            choices.append(a)
-            o = bridge.step(o.actions[a])
+        for step in plan["plan"]:
+            if not fits(o, step):
+                break  # think again
+            choices.append(step[0])
+            o = bridge.step(o.actions[step[0]])
     won = bool(o.victory) if o.done else True
     return {"won": won, "choices": choices, "changed": changed, "obs": o,
             "failures": p.failures}
