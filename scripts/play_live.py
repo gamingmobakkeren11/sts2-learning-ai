@@ -78,16 +78,29 @@ def main() -> None:
 
 def play(args, bridge, agent) -> None:
     for n in range(args.runs):
-        if args.auto_start:
-            from sts2ai.live_menu import start_run
-            how = start_run(bridge, args.character, log=lambda m: print(m, flush=True))
-            if how != "started":
-                print(f"[自動開始] できませんでした（{how}）", flush=True)
-        print(f"ラン {n + 1}/{args.runs}: ゲームでランを開始してください（待機中）…", flush=True)
+        print(f"ラン {n + 1}/{args.runs}: ランの開始を待っています…", flush=True)
+        tried = 0.0
         while True:
-            obs = bridge.observe()
+            if not bridge.health():  # the game was closed: wait for it to come back
+                time.sleep(3.0)
+                continue
+            try:
+                obs = bridge.observe()
+            except OSError:  # includes URLError: the game is closing or starting
+                time.sleep(3.0)
+                continue
             if obs.screen not in (MENU, GAME_OVER) and obs.actions:
                 break
+            if args.auto_start and time.monotonic() - tried > 20.0:
+                from sts2ai.live_menu import start_run
+                try:
+                    how = start_run(bridge, args.character, log=lambda m: print(m, flush=True))
+                except OSError:
+                    how = "no connection"
+                if how != "started":
+                    print(f"[自動開始] できませんでした（{how}）。少し待ってもう一度試します", flush=True)
+                tried = time.monotonic()
+                continue
             time.sleep(1.0)
         result = play_run(bridge, agent, obs, log_dir=args.logs, verbose=True)
         print("結果:", result)
