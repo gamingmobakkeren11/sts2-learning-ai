@@ -124,8 +124,12 @@ class Search:
     """Chooses the next plan. ``run_all`` runs many ``Playouts.run`` calls (keyword arguments)
     and returns their results in order, or None for one that failed."""
 
-    def __init__(self, run_all, plans: int = 8, seed: int = 1):
+    def __init__(self, run_all, plans: int = 8, seed: int = 1, first: int = 3, more: int = 7,
+                 top: int = 3):
+        """``plans`` proposed, each tried in ``first`` futures; the best ``top`` (and the
+        network's own) in ``more`` futures besides."""
         self.run_all, self.plans = run_all, plans
+        self.first, self.more, self.top = first, more, top
         self.rng = np.random.default_rng(seed)
 
     def plan(self, save: str, prefix: list[int], resume_room: bool = False) -> dict | None:
@@ -143,17 +147,17 @@ class Search:
                 scores.setdefault(g[1], [])
         if len(scores) == 1:
             return {"plan": own, "own": True, "gain": 0.0, "score": None, "tried": 1}
-        futures = [int(f) for f in self.rng.integers(1, 2 ** 31, 10)]
+        futures = [int(f) for f in self.rng.integers(1, 2 ** 31, self.first + self.more)]
 
         def more(plans, fs):
             jobs = [(p, f) for p in plans for f in fs]
             for (p, _), g in zip(jobs, self.run_all([{**base, "future": f, "plan": p}
                                                      for p, f in jobs])):
                 scores[p].append(g[0] if g else np.nan)
-        more(list(scores), futures[:3])
-        top = sorted(scores, key=lambda p: -np.nan_to_num(np.nanmean([*scores[p], 0.0])))[:3]
+        more(list(scores), futures[:self.first])
+        top = sorted(scores, key=lambda p: -np.nan_to_num(np.nanmean([*scores[p], 0.0])))[:self.top]
         top = list(dict.fromkeys([*top, own]))
-        more(top, futures[3:])
+        more(top, futures[self.first:])
         # Leave the network's own plan only for a clear gain over the same futures.
         best, gain = own, 0.0
         for p in top:
@@ -166,7 +170,7 @@ class Search:
 
 
 def play_fight(bridge, net, save: str, seed: int = 1, resume_room: bool = False,
-               node: int | None = None) -> dict:
+               node: int | None = None, **size) -> dict:
     """Play a whole fight from a save made just before it, looking ahead at every plan.
 
     ``node``: the map node to take first (default: the network's choice)."""
@@ -186,7 +190,7 @@ def play_fight(bridge, net, save: str, seed: int = 1, resume_room: bool = False,
                 bridge.close()
                 if attempt == 2:
                     raise
-    s = Search(run_all, seed=seed)
+    s = Search(run_all, seed=seed, **size)
     choices: list[int] = []
     changed = 0
     o = bridge.load(save, resume_room=resume_room)

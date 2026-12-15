@@ -675,3 +675,22 @@ def test_lookahead_does_not_skip_what_the_game_cannot_skip(tmp_path):
     i = agent.choose(live)  # the plain agent (always the first) would have skipped
     assert live.actions[i].params.get("index") == 1 and agent.on and not logs
     agent.close()
+
+
+def test_rest_before_the_act_3_boss():
+    from sts2ai.agents.rest_rule import RestBeforeBoss
+    from sts2ai.core import REST, Action, Observation
+
+    class Upgrade:
+        name = "u"
+
+        def choose(self, obs):
+            return 1
+    acts = [Action("rest_option", {"option_id": "heal"}, {}, "Rest"),
+            Action("rest_option", {"option_id": "smith"}, {}, "Smith")]
+    agent = RestBeforeBoss(Upgrade())
+    rest = lambda floor, hp: Observation(REST, 3, floor, hp, 80, 0, {}, acts)
+    assert agent.choose(rest(14, 50)) == 0  # engine floors
+    assert agent.choose(rest(47, 50)) == 0  # game floors
+    assert agent.choose(rest(47, 70)) == 1  # enough HP
+    assert agent.choose(rest(10, 20)) == 1  # not the last rest site

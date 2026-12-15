@@ -29,6 +29,8 @@ def main() -> None:
     ap.add_argument("--raw-log", help="Mod から受け取った状態をそのまま保存する JSONL（調査用）")
     ap.add_argument("--lookahead", metavar="STS2_CLI_DIR",
                     help="2・3 幕ボス戦で先読みする（ヘッドレスエンジン sts2-cli のフォルダ。--agent ppo 用）")
+    ap.add_argument("--rest-before-boss", action="store_true",
+                    help="3 幕ボス直前の休憩所で、HP が 80%% 未満なら休む")
     ap.add_argument("--auto-start", action="store_true",
                     help="メインメニューから新しいラン（シングルプレイ・スタンダード）を自動で始める")
     ap.add_argument("--character", default="IRONCLAD", help="--auto-start で選ぶキャラクター")
@@ -62,6 +64,9 @@ def main() -> None:
             return obs
         bridge.observe = observe
     agent = make_agent(args.agent, args.model)
+    if args.rest_before_boss:
+        from sts2ai.agents.rest_rule import RestBeforeBoss
+        agent = RestBeforeBoss(agent)
     if args.lookahead:
         from sts2ai.bridges.headless import HeadlessBridge
         from sts2ai.lookahead import LookaheadAgent, Pool
