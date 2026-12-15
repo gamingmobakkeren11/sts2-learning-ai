@@ -170,10 +170,12 @@ class Search:
 
 
 def play_fight(bridge, net, save: str, seed: int = 1, resume_room: bool = False,
-               node: int | None = None, **size) -> dict:
+               node: int | None = None, record: list | None = None, **size) -> dict:
     """Play a whole fight from a save made just before it, looking ahead at every plan.
 
-    ``node``: the map node to take first (default: the network's choice)."""
+    ``node``: the map node to take first (default: the network's choice).
+    ``record``: gets (network input, choice, gain) for every choice made by looking ahead,
+    to teach a network; gain is how much the plan beat the network's own."""
     p = Playouts(bridge, net)
 
     def run_all(jobs):
@@ -215,6 +217,8 @@ def play_fight(bridge, net, save: str, seed: int = 1, resume_room: bool = False,
         for step in plan["plan"]:
             if not fits(o, step):
                 break  # think again
+            if record is not None and o.screen == core.COMBAT and len(o.actions) > 1:
+                record.append((net.encode(o), step[0], float(plan.get("gain") or 0.0)))
             choices.append(step[0])
             o = bridge.step(o.actions[step[0]])
     won = bool(o.victory) if o.done else True
