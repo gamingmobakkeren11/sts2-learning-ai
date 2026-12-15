@@ -15,6 +15,7 @@ The game's own files are only read.
 """
 from __future__ import annotations
 
+import dataclasses
 import glob
 import json
 import multiprocessing as mp
@@ -248,7 +249,7 @@ class LookaheadAgent:
             return None
         self.repeats = 0
         twin = self.state
-        a = self._decide(twin)
+        a = self._decide(twin, obs)
         live = self._translate(twin, twin.actions[a], obs)
         if live is None:
             self._off(f"同じ手が実ゲームにありません: {twin.actions[a].label} "
@@ -284,9 +285,16 @@ class LookaheadAgent:
                 d["times"] += 1
         return True
 
-    def _decide(self, twin: Observation) -> int:
+    def _decide(self, twin: Observation, obs: Observation) -> int:
         if twin.screen != core.COMBAT:
             self.plan = []
+            # Some choices (e.g. the Knowledge Demon's) cannot be skipped in the game, although
+            # the engine allows it: choose among the others then.
+            keep = [k for k, a in enumerate(twin.actions) if a.kind != "skip"]
+            if keep and len(keep) < len(twin.actions) and not any(
+                    b.kind == "skip" for b in obs.actions):
+                return keep[self.agent.choose(dataclasses.replace(
+                    twin, actions=[twin.actions[k] for k in keep]))]
             return self.agent.choose(twin)
         if self.plan and fits(twin, self.plan[0]):
             return self.plan.pop(0)[0]

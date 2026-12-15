@@ -653,3 +653,25 @@ def test_start_run_reveals_the_timeline_first(monkeypatch):
                          "singleplayer", "standard", "IRONCLAD", "embark"]
     old = _Menus(can_reveal=False)
     assert live_menu.start_run(old, log=lambda m: None) == "timeline_unlock_pending"
+
+
+def test_lookahead_does_not_skip_what_the_game_cannot_skip(tmp_path):
+    from sts2ai.core import CARD_SELECT, Action, Observation
+    hand = [("STRIKE", "AnyEnemy")]
+    pick = Observation(CARD_SELECT, 2, 16, 50, 80, 0, {"decision": "card_select", "cards": [
+        {"index": 0, "id": "CARD.DISINTEGRATION", "upgraded": False},
+        {"index": 1, "id": "CARD.MIND_ROT", "upgraded": False}]}, [
+        Action("skip", {}, {"action": "skip_select"}, "skip"),
+        Action("select_card", {"indices": [1]}, {"action": "select_cards"}, "Mind Rot")])
+    agent, logs = _lookahead(tmp_path, [_engine_fight(hand, [("QUEEN", 90)]), pick, pick])
+    o = _live_fight(hand, [("QUEEN", 90)])
+    agent.choose(o)
+    live = LiveBridge()._parse({"state_type": "card_select", "run": {"act": 3, "floor": 48},
+                                "player": {"hp": 50, "max_hp": 80}, "card_select": {
+        "screen_type": "choose", "can_skip": False, "cards": [
+            {"index": 0, "id": "DISINTEGRATION", "is_upgraded": False},
+            {"index": 1, "id": "MIND_ROT", "is_upgraded": False}]}})
+    assert not any(a.kind == "skip" for a in live.actions)
+    i = agent.choose(live)  # the plain agent (always the first) would have skipped
+    assert live.actions[i].params.get("index") == 1 and agent.on and not logs
+    agent.close()
