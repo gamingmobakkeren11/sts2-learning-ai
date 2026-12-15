@@ -36,6 +36,8 @@ def main() -> None:
     ap.add_argument("--character", default="IRONCLAD", help="--auto-start で選ぶキャラクター")
     ap.add_argument("--lookahead-every-fight", action="store_true",
                     help="ボス戦だけでなく、すべての戦闘で先読みする")
+    ap.add_argument("--lookahead-strong", action="store_true",
+                    help="先読みを強くする（試す手と未来を増やす。1 手あたりの時間は約 1.35 倍）")
     ap.add_argument("--lookahead-workers", type=int, default=5, help="先読みの並列数")
     ap.add_argument("--lookahead-seconds", type=float, default=15.0,
                     help="1 回の先読みにかける時間の上限（超えたら通常の AI の手を使う）")
@@ -70,10 +72,12 @@ def main() -> None:
     if args.lookahead:
         from sts2ai.bridges.headless import HeadlessBridge
         from sts2ai.lookahead import LookaheadAgent, Pool
+        from sts2ai.search import STRONG
         agent = LookaheadAgent(
             agent, bridge, HeadlessBridge(args.lookahead),
             Pool(args.lookahead, args.model, args.lookahead_workers, args.lookahead_seconds),
-            every_fight=args.lookahead_every_fight, log=lambda m: print(m, flush=True))
+            every_fight=args.lookahead_every_fight, log=lambda m: print(m, flush=True),
+            search_size=STRONG if args.lookahead_strong else None)
     try:
         play(args, bridge, agent)
     finally:

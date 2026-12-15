@@ -162,8 +162,9 @@ class LookaheadAgent:
 
     def __init__(self, agent: PPOAgent, live, twin, pool=None, acts=(2, 3), every_fight=False,
                  find_save=find_run_save, copy_dir: str = "logs/lookahead", log=print,
-                 patience: float = 8.0):
+                 patience: float = 8.0, search_size: dict | None = None):
         self.agent, self.live, self.twin, self.pool = agent, live, twin, pool
+        self.search_size = search_size or {}
         self.name = agent.name + "+lookahead"
         self.acts, self.every_fight, self.find_save, self.log = acts, every_fight, find_save, log
         self.copy_dir, self.patience = copy_dir, patience
@@ -307,7 +308,7 @@ class LookaheadAgent:
         self.pool.start_clock()
         found = None
         try:
-            found = Search(self.pool.run_all, seed=len(self.choices) + 1).plan(
+            found = Search(self.pool.run_all, seed=len(self.choices) + 1, **self.search_size).plan(
                 self.save, self.choices, resume_room=True)
         except TimeoutError:
             self.stats["timeouts"] += 1
