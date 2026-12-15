@@ -600,3 +600,56 @@ def test_a_plan_stops_when_luck_goes_another_way():
     step = step_of(planned, k)
     assert fits(_engine_fight(hand, [("QUEEN", 70), ("GUARD", 20)]), step)
     assert not fits(_engine_fight(hand, [("QUEEN", 90)]), step)  # the list of choices moved
+
+
+class _Menus:
+    """A game that waits in its menus, with one timeline epoch to reveal first."""
+
+    def __init__(self, can_reveal=True):
+        self.screen, self.waiting, self.inspect = "main", 1, False
+        self.can_reveal, self.sent = can_reveal, []
+
+    def _request(self, method, body=None):
+        if self.screen == "run":
+            return {"state_type": "map"}
+        state = {"state_type": "menu", "menu_screen": self.screen}
+        if self.screen == "main":
+            state["options"] = ["timeline", "settings"] + (["singleplayer"] if not self.waiting else [])
+            if self.waiting:
+                state["options"].remove("timeline")
+                state["blocked_options"] = [{"name": "timeline", "enabled": False,
+                                             "reason": "manual_epoch_reveal_required"}]
+        return state
+
+    def menu_select(self, option, seed=None):
+        self.sent.append(option)
+        go = {("main", "singleplayer"): "singleplayer", ("singleplayer", "standard"): "character_select",
+              ("timeline", "back"): "main"}
+        if (self.screen, option) == ("main", "timeline_reveal"):
+            if not self.can_reveal:
+                return {"status": "error", "error": "Unknown menu option"}
+            self.screen = "timeline"
+        elif (self.screen, option) == ("timeline", "reveal"):
+            if not self.waiting:
+                return {"status": "ok", "done": True}
+            self.waiting, self.inspect = 0, True
+        elif (self.screen, option) == ("timeline", "advance"):
+            if not self.inspect:
+                return {"status": "ok", "done": True}
+            self.inspect = False
+        elif (self.screen, option) == ("character_select", "embark"):
+            self.screen = "run"
+        elif (self.screen, option) in go:
+            self.screen = go[(self.screen, option)]
+        return {"status": "ok"}
+
+
+def test_start_run_reveals_the_timeline_first(monkeypatch):
+    from sts2ai import live_menu
+    monkeypatch.setattr(live_menu.time, "sleep", lambda s: None)
+    game = _Menus()
+    assert live_menu.start_run(game, log=lambda m: None) == "started"
+    assert game.sent == ["timeline_reveal", "reveal", "advance", "advance", "reveal", "back",
+                         "singleplayer", "standard", "IRONCLAD", "embark"]
+    old = _Menus(can_reveal=False)
+    assert live_menu.start_run(old, log=lambda m: None) == "timeline_unlock_pending"

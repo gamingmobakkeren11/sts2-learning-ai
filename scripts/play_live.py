@@ -29,6 +29,9 @@ def main() -> None:
     ap.add_argument("--raw-log", help="Mod から受け取った状態をそのまま保存する JSONL（調査用）")
     ap.add_argument("--lookahead", metavar="STS2_CLI_DIR",
                     help="2・3 幕ボス戦で先読みする（ヘッドレスエンジン sts2-cli のフォルダ。--agent ppo 用）")
+    ap.add_argument("--auto-start", action="store_true",
+                    help="メインメニューから新しいラン（シングルプレイ・スタンダード）を自動で始める")
+    ap.add_argument("--character", default="IRONCLAD", help="--auto-start で選ぶキャラクター")
     ap.add_argument("--lookahead-every-fight", action="store_true",
                     help="ボス戦だけでなく、すべての戦闘で先読みする")
     ap.add_argument("--lookahead-workers", type=int, default=5, help="先読みの並列数")
@@ -75,7 +78,12 @@ def main() -> None:
 
 def play(args, bridge, agent) -> None:
     for n in range(args.runs):
-        print(f"ラン {n + 1}/{args.runs}: ゲームでランを開始してください（待機中）…")
+        if args.auto_start:
+            from sts2ai.live_menu import start_run
+            how = start_run(bridge, args.character, log=lambda m: print(m, flush=True))
+            if how != "started":
+                print(f"[自動開始] できませんでした（{how}）", flush=True)
+        print(f"ラン {n + 1}/{args.runs}: ゲームでランを開始してください（待機中）…", flush=True)
         while True:
             obs = bridge.observe()
             if obs.screen not in (MENU, GAME_OVER) and obs.actions:

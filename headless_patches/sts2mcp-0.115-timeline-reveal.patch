@@ -1,0 +1,61 @@
+--- a/McpMod.Actions.cs	2026-12-12 00:00:36.608813300 +0900
++++ b/McpMod.Actions.cs	2026-12-15 21:26:12.065265600 +0900
+@@ -1208,6 +1208,19 @@
+         var timelineScreen = FindFirst<NTimelineScreen>(tree.Root);
+         if (timelineScreen != null && IsNodeVisible(timelineScreen))
+         {
++            if (string.Equals(option, "reveal", System.StringComparison.OrdinalIgnoreCase))
++            {
++                // Click an obtained (not yet revealed) epoch slot, as a player would.
++                foreach (var slot in FindAll<NEpochSlot>(timelineScreen))
++                {
++                    if (slot.State == EpochSlotState.Obtained && IsNodeVisible(slot) && slot.IsEnabled)
++                    {
++                        slot.ForceClick();
++                        return new Dictionary<string, object?> { ["status"] = "ok", ["message"] = "Revealed an epoch" };
++                    }
++                }
++                return new Dictionary<string, object?> { ["status"] = "ok", ["message"] = "No epoch to reveal", ["done"] = true };
++            }
+             if (string.Equals(option, "advance", System.StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(option, "proceed", System.StringComparison.OrdinalIgnoreCase))
+             {
+@@ -1297,7 +1310,7 @@
+                 }
+                 return Error("Back button not available on timeline");
+             }
+-            return Error($"Unknown timeline option: {option}. Use: advance, back");
++            return Error($"Unknown timeline option: {option}. Use: reveal, advance, back");
+         }
+ 
+         // Multiplayer Join Friend screen — friend list, refresh, back, or join_<index>/<player_id>.
+@@ -1401,7 +1414,10 @@
+ 
+             // Main menu buttons
+             var normalizedMainMenuOption = option.ToLowerInvariant();
+-            if (normalizedMainMenuOption == "timeline")
++            // timeline_reveal: open the timeline to reveal waiting epochs, as a player would.
++            if (normalizedMainMenuOption == "timeline_reveal")
++                normalizedMainMenuOption = "timeline_open";
++            else if (normalizedMainMenuOption == "timeline")
+             {
+                 var unrevealedEpochs = GetProgressEpochIdsByState("Obtained", "ObtainedNoSlot");
+                 if (unrevealedEpochs.Count > 0)
+@@ -1414,6 +1430,7 @@
+                 "multiplayer" => "_multiplayerButton",
+                 "compendium" => "_compendiumButton",
+                 "timeline" => "_timelineButton",
++                "timeline_open" => "_timelineButton",
+                 "settings" => "_settingsButton",
+                 "continue" => "_continueButton",
+                 "abandon_run" => "_abandonRunButton",
+--- a/McpMod.StateBuilder.cs	2026-12-12 00:00:36.610812900 +0900
++++ b/McpMod.StateBuilder.cs	2026-12-15 21:26:12.067274900 +0900
+@@ -215,6 +215,7 @@
+                             result["message"] = "Timeline screen.";
+                             result["options"] = new List<Dictionary<string, object?>>
+                             {
++                                new() { ["name"] = "reveal", ["enabled"] = true },
+                                 new() { ["name"] = "advance", ["enabled"] = true },
+                                 new() { ["name"] = "back", ["enabled"] = true }
+                             };
