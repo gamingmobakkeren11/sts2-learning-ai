@@ -354,7 +354,10 @@ class LookaheadAgent:
         """Click the chosen cards one by one; the game asks for a confirmation after that."""
         raw = obs.raw or {}
         screen = raw.get("hand_select") or raw.get("card_select") or {}
-        if self.clicked and self.clicked[0] == screen and self.clicked[2] < 3:
+        grid = bool(raw.get("card_select")) and screen.get("screen_type") != "choose"
+        # A grid (e.g. "up to 2 cards from the discard pile") does not show what is selected:
+        # an unchanged screen is no missed click there, and clicking again would un-select.
+        if not grid and self.clicked and self.clicked[0] == screen and self.clicked[2] < 3:
             self.clicked = (*self.clicked[:2], self.clicked[2] + 1)
             return self._send(obs, self.clicked[1])  # the game missed the click
         i = self._next_pick(obs, screen)
@@ -373,6 +376,8 @@ class LookaheadAgent:
             for i, b in enumerate(obs.actions):
                 if b.kind == kind:
                     return i
+        if screen.get("can_confirm"):  # fewer cards than the most allowed: confirm anyway
+            return self._send(obs, Action("confirm", {}, {"action": "confirm_selection"}, "confirm"))
         self._off("カードを選ぶ画面で、同じカードが見つかりません")
         return None
 

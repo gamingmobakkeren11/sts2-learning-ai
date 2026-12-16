@@ -694,3 +694,18 @@ def test_rest_before_the_act_3_boss():
     assert agent.choose(rest(47, 50)) == 0  # game floors
     assert agent.choose(rest(47, 70)) == 1  # enough HP
     assert agent.choose(rest(10, 20)) == 1  # not the last rest site
+
+
+def test_lookahead_grid_pick_does_not_click_twice():
+    """"Up to 2 cards" grids do not show the selection: one click per card, then confirm."""
+    from sts2ai.lookahead import LookaheadAgent
+    from sts2ai.core import CARD_SELECT, Action, Observation
+    la = LookaheadAgent.__new__(LookaheadAgent)
+    la.clicked, la.picks, la._off = None, [("DEFEND_IRONCLAD", False)], lambda m: None
+    screen = {"screen_type": "NCombatPileCardSelectScreen", "prompt": "最大2枚", "can_confirm": True,
+              "cards": [{"index": 0, "id": "STRIKE_IRONCLAD"}, {"index": 1, "id": "DEFEND_IRONCLAD"}]}
+    sel = lambda i: Action("select_card", {"index": i}, {"action": "select_card", "index": i}, "")
+    obs = Observation(CARD_SELECT, 1, 2, 80, 80, 0, {"card_select": screen}, [sel(0), sel(1)])
+    assert obs.actions[la._pick(obs)].params["index"] == 1
+    obs = Observation(CARD_SELECT, 1, 2, 80, 80, 0, {"card_select": screen}, [sel(0)])
+    assert obs.actions[la._pick(obs)].payload == {"action": "confirm_selection"}
