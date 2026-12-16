@@ -35,6 +35,8 @@ if __name__ == "__main__":
                     help="先の報酬をどれだけ重く見るか（1 に近いほど先まで見る）")
     ap.add_argument("--boss-runs", type=int, default=0,
                     help="1 回の更新ごとに混ぜる、ボス直前から始める練習の数")
+    ap.add_argument("--boss-acts", type=int, nargs="+",
+                    help="この幕のボスだけを練習する（例: --boss-acts 3）")
     ap.add_argument("--refit-runs", type=int, default=0,
                     help="報酬を変えたとき、PPO の前に価値の見積もりを学び直すためのラン数")
     ap.add_argument("--facing", action="store_true",
@@ -48,6 +50,7 @@ if __name__ == "__main__":
                 eval_runs=args.eval_runs, character=args.character, log_dir=args.logs,
                 resume=args.resume, init=args.init, open_potion_runs=args.open_potion_runs,
                 rewards=args.rewards, gamma=args.gamma, boss_runs=args.boss_runs,
+                boss_acts=tuple(args.boss_acts or ()) or None,
                 refit_runs=args.refit_runs, facing=args.facing, entropy=args.entropy,
                 log=lambda m: print(m, flush=True))
     print(json.dumps(rep, ensure_ascii=False, indent=1))

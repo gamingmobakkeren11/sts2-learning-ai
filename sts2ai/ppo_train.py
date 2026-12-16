@@ -178,8 +178,10 @@ class Pool:
                 p.terminate()
 
 
-def pick_boss_saves(save_dir: str, n: int, rng: np.random.Generator) -> list[str]:
-    """Choose ``n`` states to practise from (later acts more often); drop the oldest ones."""
+def pick_boss_saves(save_dir: str, n: int, rng: np.random.Generator,
+                    acts: tuple[int, ...] | None = None) -> list[str]:
+    """Choose ``n`` states to practise from (later acts more often); drop the oldest ones.
+    ``acts``: practise only these acts' bosses."""
     files: dict[int, list[str]] = {}
     for e in sorted(os.scandir(save_dir), key=lambda e: e.stat().st_mtime):
         files.setdefault(int(e.name[3]), []).append(e.path)
@@ -187,7 +189,7 @@ def pick_boss_saves(save_dir: str, n: int, rng: np.random.Generator) -> list[str
         for f in fs[:-BOSS_SAVES]:
             os.remove(f)
         files[act] = fs[-BOSS_SAVES:]
-    acts = sorted(a for a in files if a in BOSS_SHARE)
+    acts = sorted(a for a in files if a in BOSS_SHARE and (not acts or a in acts))
     if not acts:
         return []
     p = np.array([BOSS_SHARE[a] for a in acts])
@@ -415,7 +417,7 @@ def train(cli_dir: str, model_path: str, workers: int = 8, minutes: float = 30.0
           resume: bool = False, init: str | None = None, open_potion_runs: int = 0,
           rewards: str = "standard", gamma: float = GAMMA, boss_runs: int = 0,
           refit_runs: int = 0, facing: bool = False, entropy: float = 0.01,
-          log=print) -> dict:
+          boss_acts: tuple[int, ...] | None = None, log=print) -> dict:
     torch.set_num_threads(max(1, min(8, os.cpu_count() or 1)))
     os.makedirs(log_dir, exist_ok=True)
     keep_awake(True)
@@ -503,7 +505,7 @@ def train(cli_dir: str, model_path: str, workers: int = 8, minutes: float = 30.0
             ver += 1
             save_model(net, weights_path)
             outs = pool.run("sample", runs_per_iter, ver=ver, on_result=record("ppo"),
-                            starts=pick_boss_saves(save_dir, boss_runs, rng) if save_dir else [])
+                            starts=pick_boss_saves(save_dir, boss_runs, rng, boss_acts) if save_dir else [])
             all_ppo += [o["result"] for o in outs if o["start"] is None]
             fights = {a: [o["result"]["bosses"] > 0 for o in outs
                           if o["start"] and o["result"].get("first_act") == a] for a in BOSS_SHARE}
