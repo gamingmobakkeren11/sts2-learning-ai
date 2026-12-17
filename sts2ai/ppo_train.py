@@ -350,13 +350,17 @@ def refit_value(net: Net, outs: list[dict], gamma: float, epochs: int = 4, batch
 
 
 def ppo_update(net: Net, opt, outs: list[dict], epochs: int = 3, batch: int = 512,
-               gamma: float = GAMMA, clip: float = 0.2, ent_coef: float = 0.01, vf_coef: float = 0.5) -> dict:
-    X, A, LP, ADV, RET = [], [], [], [], []
+               gamma: float = GAMMA, clip: float = 0.2, ent_coef: float = 0.01, vf_coef: float = 0.5,
+               anchor: Net | None = None, anchor_coef: float = 0.0) -> dict:
+    """``anchor``: a net to stay close to (KL) on the steps of whole runs, so that practising
+    from boss starts does not change how the rest of the run is played."""
+    X, A, LP, ADV, RET, RUN = [], [], [], [], [], []
     for o in outs:
         if not o["A"]:
             continue
         adv, ret = gae(o["R"], o["V"], o.get("LV", 0.0), gamma)
         X += o["X"]; A += o["A"]; LP += o["LP"]; ADV += list(adv); RET += list(ret)
+        RUN += [o.get("start") is None] * len(o["A"])
     n = len(A)
     if n == 0:
         return {}
@@ -365,8 +369,9 @@ def ppo_update(net: Net, opt, outs: list[dict], epochs: int = 3, batch: int = 51
     ADV_t = torch.tensor(ADV, dtype=torch.float32)
     ADV_t = (ADV_t - ADV_t.mean()) / (ADV_t.std() + 1e-8)
     RET_t = torch.tensor(RET, dtype=torch.float32)
+    RUN_t = torch.tensor(RUN, dtype=torch.bool)
     net.train()
-    stats = {"pl": 0.0, "vl": 0.0, "ent": 0.0, "kl": 0.0, "k": 0}
+    stats = {"pl": 0.0, "vl": 0.0, "ent": 0.0, "kl": 0.0, "anchor": 0.0, "k": 0}
     for _ in range(epochs):
         perm = np.random.permutation(n)
         for k in range(0, n, batch):
@@ -382,6 +387,13 @@ def ppo_update(net: Net, opt, outs: list[dict], epochs: int = 3, batch: int = 51
             vl = ((val - RET_t[idx]) ** 2).mean()
             ent = -(logp_all.exp() * logp_all.masked_fill(~mb, 0.0)).sum(-1).mean()
             loss = pl + vf_coef * vl - ent_coef * ent
+            run = RUN_t[idx]
+            if anchor is not None and anchor_coef > 0 and run.any():
+                with torch.no_grad():
+                    ref = torch.log_softmax(anchor(*batch_x)[0], -1)
+                kl = (ref.exp() * (ref - logp_all)).masked_fill(~mb, 0.0).sum(-1)[run].mean()
+                loss = loss + anchor_coef * kl
+                stats["anchor"] += kl.item()
             opt.zero_grad(); loss.backward()
             torch.nn.utils.clip_grad_norm_(net.parameters(), 0.5)
             opt.step()
@@ -417,7 +429,8 @@ def train(cli_dir: str, model_path: str, workers: int = 8, minutes: float = 30.0
           resume: bool = False, init: str | None = None, open_potion_runs: int = 0,
           rewards: str = "standard", gamma: float = GAMMA, boss_runs: int = 0,
           refit_runs: int = 0, facing: bool = False, entropy: float = 0.01,
-          boss_acts: tuple[int, ...] | None = None, log=print) -> dict:
+          boss_acts: tuple[int, ...] | None = None, anchor_coef: float = 0.0,
+          log=print) -> dict:
     torch.set_num_threads(max(1, min(8, os.cpu_count() or 1)))
     os.makedirs(log_dir, exist_ok=True)
     keep_awake(True)
@@ -499,6 +512,12 @@ def train(cli_dir: str, model_path: str, workers: int = 8, minutes: float = 30.0
 
         # 2. PPO until the time budget is used
         opt = torch.optim.Adam(net.parameters(), lr=3e-4)
+        anchor = None
+        if anchor_coef > 0:  # the starting model, to stay close to on whole runs
+            anchor, _ = load_model(start) if start else (None, None)
+            if anchor is not None:
+                anchor.eval()
+        ckpt_every = 25
         t0 = time.time()
         ver, all_ppo, blocks = 1, [], []
         while time.time() - t0 < minutes * 60:
@@ -509,8 +528,12 @@ def train(cli_dir: str, model_path: str, workers: int = 8, minutes: float = 30.0
             all_ppo += [o["result"] for o in outs if o["start"] is None]
             fights = {a: [o["result"]["bosses"] > 0 for o in outs
                           if o["start"] and o["result"].get("first_act") == a] for a in BOSS_SHARE}
-            st = ppo_update(net, opt, outs, gamma=gamma, ent_coef=entropy)
+            st = ppo_update(net, opt, outs, gamma=gamma, ent_coef=entropy,
+                            anchor=anchor, anchor_coef=anchor_coef)
             save_model(net, model_path, {"phase": "ppo", "ppo_runs": len(all_ppo), "version": ver})
+            if (ver - 1) % ckpt_every == 0:  # keep checkpoints to compare later
+                save_model(net, model_path.replace(".pt", f"_it{ver - 1}.pt"),
+                           {"phase": "ppo", "version": ver})
             fcsv.flush()
             while len(all_ppo) >= (len(blocks) + 1) * 1000:
                 b = all_ppo[len(blocks) * 1000:(len(blocks) + 1) * 1000]
@@ -525,7 +548,7 @@ def train(cli_dir: str, model_path: str, workers: int = 8, minutes: float = 30.0
             early = sum(r.get("potions_early", 0) for r in last) / pot
             log(f"  iter {ver - 1}: {len(all_ppo)} ラン, 直近平均 "
                 f"{np.mean([progress(r) for r in last]):.1f} 階, "
-                f"ent {st.get('ent', 0):.2f} kl {st.get('kl', 0):.3f} vl {st.get('vl', 0):.2f} "
+                f"ent {st.get('ent', 0):.2f} kl {st.get('kl', 0):.3f} vl {st.get('vl', 0):.2f} anchor {st.get('anchor', 0):.4f} "
                 f"先にポーション {early:.0%}"
                 + "".join(f" {a}幕ボス練習 {np.mean(w):.0%}" for a, w in fights.items() if w))
         report["ppo_runs"] = len(all_ppo)
