@@ -57,7 +57,10 @@ def fits(obs: core.Observation, step: tuple[int, str]) -> bool:
 class Playouts:
     """Plays fights to the end from (save, choices so far). One engine, one network."""
 
-    def __init__(self, bridge, net):
+    def __init__(self, bridge, net, value=None, blend: float = 0.5):
+        """``value``: an estimator of the chance to win an act 3 boss fight (see boss_value);
+        its opinion at the end of the plan is mixed into the playout's score by ``blend``."""
+        self.value, self.blend = value, blend
         self.b = bridge
         self.failures: list[str] = []
         self.best = PPOAgent(net=net)
@@ -88,9 +91,16 @@ class Playouts:
         start, made, planning = len(prefix), [], propose is not None
         steps = 0
         used = 0  # potions
+        leaf = None  # (chance to win, HP share, damage share) where the plan ended
         while not o.done and o.act == act and steps < MAX_STEPS and not tracker.fights_won:
             if steps == start:
                 self.b.reseed(future)
+            if (self.value is not None and leaf is None and steps >= start and act == 3
+                    and o.screen == core.COMBAT
+                    and ((propose is None and steps - start >= len(plan))
+                         or (propose is not None and not planning))):
+                leaf = (self.value.value(o), (o.hp or 0) / max(1, o.max_hp or 1),
+                        min(1.0, tracker.boss_damage / BOSS_DAMAGE.get(act, 520.0)))
             if steps < start:
                 a = prefix[steps]
             elif steps - start < len(plan) and fits(o, plan[steps - start]):
@@ -115,9 +125,14 @@ class Playouts:
                 o = self.b.step(o.actions[self.best.choose(o)])
         dealt = min(1.0, tracker.boss_damage / BOSS_DAMAGE.get(act, 520.0))
         if not won:
-            return 0.4 * dealt, tuple(made)
-        # After a normal fight the run goes on, so a potion has to be worth its use.
-        return 1.0 + 0.3 * hp / max_hp - (0.0 if boss else POTION * used), tuple(made)
+            score = 0.4 * dealt
+        else:  # after a normal fight the run goes on, so a potion has to be worth its use
+            score = 1.0 + 0.3 * hp / max_hp - (0.0 if boss else POTION * used)
+        if leaf is not None and boss:
+            v, share, done = leaf
+            guess = v * (1.0 + 0.3 * share) + (1 - v) * 0.4 * done
+            score = (1 - self.blend) * score + self.blend * guess
+        return score, tuple(made)
 
 
 # A bigger search: 12 plans, the best 4 tried in 16 futures. On 108 act 3 boss fights of v5 it
@@ -174,13 +189,14 @@ class Search:
 
 
 def play_fight(bridge, net, save: str, seed: int = 1, resume_room: bool = False,
-               node: int | None = None, record: list | None = None, **size) -> dict:
+               node: int | None = None, record: list | None = None, value=None,
+               blend: float = 0.5, **size) -> dict:
     """Play a whole fight from a save made just before it, looking ahead at every plan.
 
     ``node``: the map node to take first (default: the network's choice).
     ``record``: gets (network input, choice, gain) for every choice made by looking ahead,
     to teach a network; gain is how much the plan beat the network's own."""
-    p = Playouts(bridge, net)
+    p = Playouts(bridge, net, value, blend)
 
     def run_all(jobs):
         return [p.try_run(**j) for j in jobs]
